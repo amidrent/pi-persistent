@@ -1,10 +1,19 @@
 {
   "name": "pi-persistent",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Persistent reasoning and verifiable, resumable goals for Pi",
+  "author": "MyDum-bsu",
+  "homepage": "https://github.com/MyDum-bsu/pi-persistent#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MyDum-bsu/pi-persistent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/MyDum-bsu/pi-persistent/issues"
+  },
   "type": "module",
   "license": "MIT",
-  "keywords": ["pi-package", "pi-extension", "goals", "persistent"],
+  "keywords": ["pi-package", "pi-extension", "goals", "persistent", "gpt-6.3-astra"],
   "engines": { "node": ">=22.19.0" },
   "files": ["extensions", "src", "skills", "CHANGELOG.md"],
   "pi": {

@@ -12,15 +12,22 @@ Pi runs the checks at a natural stopping point. If they fail, the next turn gets
 
 Use Pi 1.10.0 or later on Node.js 22.19.0 or later. The verifier uses a POSIX shell and process groups. The package uses Pi's own peer packages and has zero runtime dependencies to install separately.
 
-Install directly from GitHub:
+Install from npm (indexed in the [Pi package gallery](https://pi.dev/packages)):
+
+```sh
+pi install npm:pi-persistent
+```
+
+Or try it for a single session without modifying settings:
+
+```sh
+pi -e npm:pi-persistent
+```
+
+Or install directly from GitHub or a local checkout:
 
 ```sh
 pi install git:github.com/MyDum-bsu/pi-persistent
-```
-
-Or from the parent of a local checkout:
-
-```sh
 pi install ./pi-persistent
 ```
 
