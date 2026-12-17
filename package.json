@@ -1,15 +1,15 @@
 {
   "name": "pi-persistent",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Persistent reasoning and verifiable, resumable goals for Pi",
-  "author": "MyDum-bsu",
-  "homepage": "https://github.com/MyDum-bsu/pi-persistent#readme",
+  "author": "amidrent",
+  "homepage": "https://github.com/amidrent/pi-persistent#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/MyDum-bsu/pi-persistent.git"
+    "url": "git+https://github.com/amidrent/pi-persistent.git"
   },
   "bugs": {
-    "url": "https://github.com/MyDum-bsu/pi-persistent/issues"
+    "url": "https://github.com/amidrent/pi-persistent/issues"
   },
   "type": "module",
   "license": "MIT",

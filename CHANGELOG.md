@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2 — 2026-12-17
+
+- Update GitHub repository, homepage, bugs, author, and install docs to `amidrent/pi-persistent`.
+
 ## 1.0.1 — 2026-12-17
 
 - Add npm registry metadata (`repository`, `homepage`, `bugs`, `author`) for Pi Package Gallery (`pi.dev/packages`) discovery.

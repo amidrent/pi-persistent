@@ -27,7 +27,7 @@ pi -e npm:pi-persistent
 Or install directly from GitHub or a local checkout:
 
 ```sh
-pi install git:github.com/MyDum-bsu/pi-persistent
+pi install git:github.com/amidrent/pi-persistent
 pi install ./pi-persistent
 ```
 
