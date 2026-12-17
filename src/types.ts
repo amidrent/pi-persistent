@@ -1,0 +1,113 @@
+export const STATE_TYPE = "pi-persistent";
+export const EVENT_TYPE = "pi-persistent-event";
+export const WAVE_SOURCE = "pi-persistent-wave";
+
+type WireMode = "auto" | "disabled" | "experimental";
+export type Origin = "manual" | "cli" | "goal";
+export interface PersistentState {
+  enabled: boolean;
+  origin: Origin | null;
+  wireMode: WireMode;
+  fallbackWireMode: "experimental" | null;
+  deadlineSec: number;
+  activatedAt: number | null;
+  deadlineAt: number | null;
+}
+
+export interface VerificationConfig {
+  verifyCmds: string[];
+  deliverables: string[];
+  verifyTimeoutSec: number;
+}
+
+export interface Limits {
+  tokenBudget: number | null;
+  wallBudgetSec: number | null;
+  maxWaves: number;
+  wavesDisabled: boolean;
+}
+
+interface GoalConfig extends VerificationConfig, Limits {
+  maxTurnsPerWave: number;
+  waveContextPct: number;
+  maxNoProgress: number;
+  maskBytes: number;
+  quotaBackoffSec: number;
+  maxQuotaWaits: number;
+}
+
+export type GoalStatus = "active" | "paused" | "budget_limited" | "usage_limited" | "blocked" | "complete";
+export type BudgetReason = "tokens" | "wall" | "max_waves";
+
+export interface GoalState extends GoalConfig {
+  id: string;
+  generation: number;
+  objective: string;
+  status: GoalStatus;
+  persistentLinked: boolean;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+  wallStartedAt: number;
+  wallPausedAccumMs: number;
+  timeUsedSeconds: number;
+  tokensUsed: number;
+  currentWave: number;
+  turnsInWave: number;
+  totalTurns: number;
+  continuationsInWave: number;
+  totalContinuations: number;
+  maskedToolOutputs: number;
+  maskedBytesSaved: number;
+  quotaWaits: number;
+  nextRetryAt: number | null;
+  noProgressStreak: number;
+  falseDoneIntercepts: number;
+  lastWorkspaceFp: string | null;
+  lastWorkspaceFpComplete: boolean;
+  lastErrorHash: string | null;
+  lastErrorTail: string | null;
+  lastVerifyStatus: "pass" | "fail" | null;
+  lastVerifyExitCode: number | null;
+  lastVerifySummary: string | null;
+  lastTurnDigest: string | null;
+  lastAccountedTurnId: string | null;
+  verifiedCompleteFp: string | null;
+  verifiedCompleteGen: number | null;
+  blocker: string | null;
+  budgetExceededReason: BudgetReason | null;
+}
+
+export interface PersistedSnapshot {
+  version: 1;
+  goalGeneration: number;
+  persistent: PersistentState;
+  goal: GoalState | null;
+  statusBarEnabled: boolean;
+}
+
+export interface GoalRequest {
+  objective: string;
+  persistent?: boolean;
+  replace?: boolean;
+  config: Partial<GoalConfig>;
+}
+
+export type GoalCommand =
+  | { kind: "status" | "pause" | "clear" | "wave" }
+  | { kind: "resume"; limits: Partial<Limits> }
+  | { kind: "statusbar"; value: "on" | "off" | "toggle" }
+  | { kind: "create"; request: GoalRequest }
+  | { kind: "error"; error: string };
+
+export type PersistCommand =
+  | { kind: "status" | "toggle" | "on" | "off" }
+  | { kind: "wire"; mode: WireMode }
+  | { kind: "deadline"; seconds: number }
+  | { kind: "error"; error: string };
+
+export type GoalEventKind = GoalStatus | "resumed" | "cleared" | "continuation" | "wave_rotated";
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}

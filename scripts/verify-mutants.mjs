@@ -1,0 +1,106 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const mutants = [
+  {
+    id: "M1", file: "src/harness/tools.ts", test: "loop", name: "update_goal rejects false completion",
+    from: "if (mechanical(goal)) {",
+    to: "if (mechanical(goal) && Boolean(0)) {",
+  },
+  {
+    id: "M2", file: "src/model-layer/wire.ts", test: "wire", name: "OAuth Responses never sends",
+    from: "return directRequest(input, mode);",
+    to: `const direct = directRequest(input, mode);
+      if (route.isOAuth) direct.input.push(updateItem("disabled"));
+      return direct;`,
+  },
+  {
+    id: "M3", file: "src/model-layer/wire.ts", test: "wire", name: "Pi WS high → low → persistent → low",
+    from: "this.updates = existingUpdates.filter(u => u.beforeRawIndex < rawItems.length);",
+    to: "this.updates = existingUpdates.slice(0, 0);",
+  },
+  {
+    id: "M4", file: "src/verify/deliverables.ts", test: "verify", name: "root confinement rejects sibling prefixes",
+    from: 'return relative !== ".." && !relative.startsWith(".." + path.sep);',
+    to: "return realTarget.startsWith(realCwd);",
+  },
+  {
+    id: "M5", file: "src/harness/loop.ts", test: "loop", name: "wave draft preserves upstream entries",
+    from: "details: { source: WAVE_SOURCE, version: 1, snapshot: this.state.snapshot() },",
+    to: "details: { source: WAVE_SOURCE, version: 1 },",
+  },
+];
+
+function copyRepository(dir) {
+  const ignored = new Set([".git", ".scratch", "node_modules", "dist-test"]);
+  cpSync(root, dir, {
+    recursive: true,
+    filter: source => !ignored.has(path.relative(root, source).split(path.sep)[0]),
+  });
+  // Reuse installed peers without downloading packages or writing through a
+  // symlink to any source, compiled test or build cache.
+  symlinkSync(realpathSync(path.join(root, "node_modules")), path.join(dir, "node_modules"), "dir");
+}
+
+function run(cwd, command, args) {
+  const result = spawnSync(command, args, {
+    cwd, encoding: "utf8", timeout: 600_000, maxBuffer: 8 << 20, env: { ...process.env, NO_COLOR: "1" },
+  });
+  if (result.error) throw result.error;
+  if (result.signal) throw new Error(`${command} terminated by ${result.signal}`);
+  return { code: result.status, log: result.stdout + result.stderr };
+}
+
+function baseline(dir) {
+  const result = run(dir, "npm", ["test"]);
+  assert.equal(result.code, 0, result.log);
+  const count = result.log.match(/^# tests (\d+)$/m)?.[1];
+  assert.ok(Number(count) > 0, result.log);
+  assert.match(result.log, /^# fail 0$/m);
+  assert.match(result.log, /^# skipped 0$/m);
+  assert.match(result.log, new RegExp(`^# pass ${count}$`, "m"));
+  console.log(`Baseline: npm test exit 0, ${count}/${count} passed`);
+  for (const mutant of mutants) assert.ok(result.log.includes(mutant.name), `Missing test for ${mutant.id}`);
+}
+
+function verify(dir, mutant) {
+  const { id, file, from, to, test, name } = mutant;
+  const target = path.join(dir, file);
+  assert.equal(realpathSync(target), target, `Refusing to mutate a symlink: ${file}`);
+  const source = readFileSync(target, "utf8");
+  assert.equal(source.split(from).length, 2, `${id} needs exactly one edit site in ${file}`);
+  try {
+    writeFileSync(target, source.replace(from, () => to));
+    const compiled = run(dir, process.execPath, [
+      "node_modules/typescript/bin/tsc", "--incremental", "--tsBuildInfoFile", "dist-test/mutants.tsbuildinfo",
+    ]);
+    assert.equal(compiled.code, 0, `${id} must compile\n${compiled.log}`);
+    const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const result = run(dir, process.execPath, [
+      "--test", "--test-reporter=tap", `--test-name-pattern=^${escapedName}`, `dist-test/test/${test}.test.js`,
+    ]);
+    assert.equal(result.code, 1, `${id} survived or could not run\n${result.log}`);
+    assert.ok(result.log.includes(`not ok 1 - ${name}`), result.log);
+    assert.match(result.log, /ERR_ASSERTION/, result.log);
+    assert.match(result.log, /^# fail 1$/m, result.log);
+    console.log(`${id} KILLED: test/${test}.test.ts exit 1 (assertion failed: ${name})`);
+  } finally {
+    writeFileSync(target, source);
+    assert.equal(readFileSync(target, "utf8"), source);
+  }
+}
+
+const sandbox = realpathSync(mkdtempSync(path.join(os.tmpdir(), "pi-persistent-mutants-")));
+try {
+  copyRepository(sandbox);
+  baseline(sandbox);
+  for (const mutant of mutants) verify(sandbox, mutant);
+  console.log(`Mutants killed: ${mutants.length}/${mutants.length}`);
+} finally {
+  rmSync(sandbox, { recursive: true, force: true });
+}

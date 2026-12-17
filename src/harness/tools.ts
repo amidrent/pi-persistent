@@ -1,0 +1,124 @@
+import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import type { GoalState } from "../types.ts";
+import { runVerification, type VerificationResult } from "../verify/runner.ts";
+import type { LoopHost } from "./host.ts";
+import { mechanical } from "./prompts.ts";
+
+export function syncGoalTools(pi: ExtensionAPI, active: boolean): void {
+  const original = pi.getActiveTools();
+  const desired = new Set(original);
+  desired.add("create_goal");
+  for (const name of ["get_goal", "update_goal"]) {
+    if (active) desired.add(name);
+    else desired.delete(name);
+  }
+  if (desired.size !== original.length || original.some(name => !desired.has(name))) {
+    pi.setActiveTools([...desired]);
+  }
+}
+
+export function recordVerification(goal: GoalState, result: VerificationResult): void {
+  goal.lastWorkspaceFp = result.preFp.fp;
+  goal.lastWorkspaceFpComplete = result.preFp.complete && result.postFp.complete;
+  goal.lastVerifyStatus = result.passed ? "pass" : "fail";
+  goal.lastVerifyExitCode = result.exitCode;
+  goal.lastVerifySummary = result.summary.slice(0, 3072);
+  goal.lastErrorTail = result.passed ? null : result.tail;
+  goal.verifiedCompleteFp = result.passed && goal.lastWorkspaceFpComplete ? result.postFp.fp : null;
+  goal.verifiedCompleteGen = result.passed ? goal.generation : null;
+  goal.updatedAt = Date.now();
+}
+
+function reply(text: string, isError = false): AgentToolResult<unknown> {
+  return { content: [{ type: "text", text }], details: {}, isError };
+}
+
+function report(goal: GoalState | null): AgentToolResult<unknown> {
+  const remainingTokens = goal?.tokenBudget == null ? null : Math.max(0, goal.tokenBudget - goal.tokensUsed);
+  const details = { goal: structuredClone(goal), remainingTokens };
+  return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+}
+
+function rejection(result: VerificationResult) {
+  const detail = result.tail.endsWith(result.summary) ? result.tail : [result.summary, result.tail].join("\n");
+  return reply(`Completion rejected. ${detail}`, true);
+}
+
+async function requestCompletion(loop: LoopHost, ctx: ExtensionContext, native?: AbortSignal) {
+  const goal = loop.state.goal;
+  if (goal?.status !== "active") return reply("No active goal.", true);
+  if (native?.aborted) return reply("Completion cancelled.", true);
+  if (mechanical(goal)) {
+    const startGen = loop.state.goalGeneration;
+    const result = await loop.operation(signal => runVerification(goal, ctx.cwd, signal), native);
+    if (!result || result.cancelled || loop.state.goalGeneration !== startGen) {
+      return reply("Verification cancelled or goal changed. No completion recorded.", true);
+    }
+    recordVerification(goal, result);
+    if (!result.passed) {
+      goal.falseDoneIntercepts++;
+      loop.persist(ctx);
+      return rejection(result);
+    }
+  } else {
+    goal.verifiedCompleteGen = goal.generation;
+  }
+  loop.persist(ctx);
+  return reply("Completion requested. Report the evidence now. The goal will be checked at settlement.");
+}
+
+function validTokens(tokens?: number): boolean {
+  return tokens === undefined || (Number.isSafeInteger(tokens) && tokens > 0);
+}
+
+function registerCreation(loop: LoopHost): void {
+  loop.pi.registerTool({
+    name: "create_goal", label: "Create goal",
+    description: "Start a durable goal only at the user's explicit request. Include outcomes, evidence, scope and stop conditions.",
+    parameters: Type.Object({
+      objective: Type.String({ minLength: 1 }),
+      tokenBudget: Type.Optional(Type.Integer({ minimum: 1, description: "Only when explicitly requested" })),
+    }, { additionalProperties: false }),
+    executionMode: "sequential",
+    async execute(...args) {
+      const [, params, signal, , ctx] = args;
+      if (signal?.aborted) return reply("Creation cancelled.", true);
+      const objective = params.objective.trim();
+      if (!objective || objective.includes("\0")) return reply("A nonempty objective is required.", true);
+      const { tokenBudget } = params;
+      if (!validTokens(tokenBudget)) {
+        return reply("Expected a positive integer tokenBudget.", true);
+      }
+      const current = loop.state.goal;
+      if (current && current.status !== "complete") {
+        return reply("An unfinished goal exists. Ask the user to use /goal --replace or /goal clear.", true);
+      }
+      const goal = loop.state.create({ objective, config: { tokenBudget: tokenBudget ?? null } });
+      loop.persist(ctx);
+      loop.send("active", goal, ctx.isIdle());
+      return report(goal);
+    },
+  });
+}
+
+export function registerTools(loop: LoopHost): void {
+  registerCreation(loop);
+  loop.pi.registerTool({
+    name: "get_goal", label: "Get goal", defaultActive: false,
+    description: "Read the active goal, verification status, wave and remaining budget.",
+    parameters: Type.Object({}, { additionalProperties: false }),
+    async execute() { return report(loop.state.goal); },
+  });
+  loop.pi.registerTool({
+    name: "update_goal", label: "Complete goal", defaultActive: false,
+    description: "Request completion only after checking every goal requirement against current evidence. Failed checks keep the goal active.",
+    parameters: Type.Object({ status: Type.Literal("complete") }, { additionalProperties: false }),
+    executionMode: "sequential",
+    async execute(...args) {
+      const [, params, signal, , ctx] = args;
+      if (params.status !== "complete") return reply("Only status complete is supported.", true);
+      return requestCompletion(loop, ctx, signal);
+    },
+  });
+}

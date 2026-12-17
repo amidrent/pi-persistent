@@ -1,0 +1,32 @@
+{
+  "name": "pi-persistent",
+  "version": "1.0.0",
+  "description": "Persistent reasoning and verifiable, resumable goals for Pi",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi-package", "pi-extension", "goals", "persistent"],
+  "engines": { "node": ">=22.19.0" },
+  "files": ["extensions", "src", "skills", "CHANGELOG.md"],
+  "pi": {
+    "extensions": ["./extensions/pi-persistent/index.ts"],
+    "skills": ["./skills"]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsc && node --test dist-test/test/*.test.js",
+    "check": "pi --no-extensions -e ./extensions/pi-persistent/index.ts --list-models __pi_persistent_load_check__",
+    "test:mutants": "node scripts/verify-mutants.mjs"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "typescript": "5.9.3"
+  }
+}

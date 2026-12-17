@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { parseDuration, parseGoal, parsePersist, parseTokens } from "../src/state/parse.ts";
+import { activeWallSec, restoreFromBranch, SessionState } from "../src/state/store.ts";
+import { STATE_TYPE, WAVE_SOURCE } from "../src/types.ts";
+
+function request(text: string) {
+  const parsed = parseGoal(text);
+  assert.equal(parsed.kind, "create", text);
+  return parsed.request;
+}
+
+test("inherited commands, status bar and resume overrides", () => {
+  assert.deepEqual(parseGoal(" "), { kind: "status" });
+  for (const kind of ["status", "pause", "resume", "clear", "wave"]) {
+    assert.equal(parseGoal(kind).kind, kind);
+    assert.equal(parseGoal(kind + " extra").kind, "error");
+  }
+  for (const value of ["on", "off", "toggle", ""]) {
+    assert.deepEqual(parseGoal(`statusbar ${value}`), { kind: "statusbar", value: value || "toggle" });
+  }
+  assert.deepEqual(parseGoal("resume --wall 0 --tokens 0 --waves 0"), {
+    kind: "resume", limits: { wallBudgetSec: null, tokenBudget: null, maxWaves: 0, wavesDisabled: false },
+  });
+  assert.deepEqual(parseGoal("resume --no-waves"), { kind: "resume", limits: { wavesDisabled: true } });
+  assert.deepEqual(parseGoal("resume --tokens=2.5M --wall 2h"), {
+    kind: "resume", limits: { tokenBudget: 2_500_000, wallBudgetSec: 7200 },
+  });
+});
+
+test("full option vocabulary, quoted shell arguments and literal objectives", () => {
+  const command = String.raw`--persistent --tokens 1.5k --wall=1.5h --waves 0 --max-turns=8 --wave-context 85%
+    --verify "test -s 'a b'" --verify='printf "%s\n" "ok"' --verify-timeout 120s
+    --deliverable "a b" --deliverable results --quota-backoff 2m --quota-waits 0
+    --mask-bytes 0 --no-progress 4 --replace Fix user's tests`;
+  assert.deepEqual(request(command), {
+    objective: "Fix user's tests", persistent: true, replace: true,
+    config: {
+      tokenBudget: 1500, wallBudgetSec: 5400, maxWaves: 0, wavesDisabled: false, maxTurnsPerWave: 8,
+      waveContextPct: 85, verifyCmds: ["test -s 'a b'", 'printf "%s\\n" "ok"'], verifyTimeoutSec: 120,
+      deliverables: ["a b", "results"], quotaBackoffSec: 120, maxQuotaWaits: 0, maskBytes: 0, maxNoProgress: 4,
+    },
+  });
+  assert.equal(request("-- --no-such-flag").objective, "--no-such-flag");
+  assert.equal(request('"pause"').objective, "pause");
+  assert.equal(request("fix --tokens 40 K tests").config.tokenBudget, 40_000);
+  assert.deepEqual(request("--no-persistent --no-waves a"), {
+    objective: "a", persistent: false, config: { wavesDisabled: true },
+  });
+});
+
+test("invalid flags, durations, paths and empty commands fail without throwing", () => {
+  const invalid = [
+    "--tokens 0", "--tokens -4", "--tokens 1e9", "--wall -1", "--wall 1z", "--waves -1", "--mask-bytes -1",
+    "--wave-context 0", "--wave-context 101", "--no-progress 0", "--max-turns 0", "--quota-waits -1",
+    "--verify-timeout 0", "--quota-backoff 0", "--verify '  '", "--verify --replace", "--replace=x",
+    "--no-waves --waves 3", "--no-persistent --persistent", "--deliverable ../a", "--deliverable /tmp",
+    "--deliverable ' '", "--deliverable .", "--deliverable a/../b", "--deliverable a\0b", "--nope",
+  ];
+  for (const v of invalid) assert.equal(parseGoal(v + " fix").kind, "error", v);
+  for (const v of ["--verify", "--persistent", "statusbar bad", 'test "abc', "resume --verify ok"]) {
+    assert.equal(parseGoal(v).kind, "error", v);
+  }
+  assert.equal(parseTokens("2.3M"), 2_300_000);
+  assert.equal(parseTokens("9".repeat(600)), undefined);
+  assert.equal(parseDuration("1d"), 86400);
+  assert.equal(parseDuration("90d"), 7_776_000);
+  assert.equal(parseDuration("999999999999d"), undefined);
+  assert.equal(parseDuration("0"), undefined);
+});
+
+test("persist toggles and accepts only well-formed wire and deadline controls", () => {
+  for (const name of ["", "status", "on", "off"]) assert.equal(parsePersist(name).kind, name || "toggle");
+  for (const mode of ["auto", "experimental", "disabled"]) {
+    assert.deepEqual(parsePersist("wire " + mode), { kind: "wire", mode });
+  }
+  assert.deepEqual(parsePersist("deadline 12h"), { kind: "deadline", seconds: 43200 });
+  for (const bad of ["toggle", "off now", "wire on", "deadline", "deadline 0", "deadline 1h extra"]) {
+    assert.equal(parsePersist(bad).kind, "error");
+  }
+});
+
+test("goal ownership transfers to manual and survives clear, replacement or completion", () => {
+  const state = new SessionState();
+  const goal = state.create(request("--persistent test"));
+  assert.equal(goal.persistentLinked, true);
+  assert.equal(state.persistent.origin, "goal");
+  state.setPersistent("manual");
+  assert.equal(goal.persistentLinked, false);
+  state.transition("complete");
+  assert.equal(state.persistent.enabled, true);
+  state.create(request("--persistent new"));
+  state.clear();
+  assert.equal(state.persistent.enabled, true);
+  state.setPersistent(null);
+  state.create(request("--persistent before"));
+  state.create(request("after"));
+  assert.equal(state.persistent.enabled, false);
+  state.create(request("--persistent another"));
+  state.transition("complete");
+  assert.equal(state.persistent.origin, null);
+  state.create(request("--persistent last"));
+  state.clear();
+  assert.equal(state.persistent.enabled, false);
+});
+
+test("branch scan skips malformed JSONL entries and recovers a wave without a custom write", () => {
+  const state = new SessionState();
+  const first = state.draft();
+  const goal = state.create(request("--persistent --wall 2h test"));
+  goal.currentWave++;
+  const wave = { type: "compaction", details: { source: WAVE_SOURCE, version: 1, snapshot: state.snapshot() } };
+  const entries: unknown[] = [first, wave, null, "{", { type: "custom", customType: STATE_TYPE, data: {} },
+    { ...first, data: { ...state.snapshot(), goal: { ...goal, verifyCmds: [null] } } },
+    { ...first, data: { ...state.snapshot(), version: 2 } }];
+  assert.deepEqual(restoreFromBranch({ getBranch: () => entries }), state.data);
+  state.clear();
+  entries.push(state.draft());
+  assert.equal(restoreFromBranch({ getBranch: () => entries })?.goal, null);
+  assert.equal(restoreFromBranch({ getBranch: () => [false, {}] }), undefined);
+});
+
+test("restore advances generation and reload pauses without charging paused time", () => {
+  const state = new SessionState();
+  const original = state.create(request("work"), 1000);
+  const saved = state.draft();
+  const branch = { getBranch: () => [saved] };
+  for (const reason of ["startup", "fork", "resume", "tree"] as const) {
+    const before = state.goalGeneration;
+    state.restore(branch, reason, 3000);
+    assert.equal(state.goal?.id, original.id);
+    assert.equal(state.goal?.status, "active");
+    assert.ok(state.goalGeneration > before);
+  }
+  assert.equal(state.restore(branch, "reload", 4000).paused, true);
+  assert.equal(state.goal?.status, "paused");
+  assert.equal(activeWallSec(state.goal!, 10_000), 3);
+  assert.equal(state.resume({}, 11_000), undefined);
+  assert.equal(activeWallSec(state.goal!, 12_000), 4);
+  state.restore(branch, "new");
+  assert.equal(state.goal, null);
+  state.restore({ getBranch: () => [] }, "tree");
+  assert.equal(state.goal, null);
+});
+
+test("resume protects each exhausted dimension and defaults allow overnight work", () => {
+  const state = new SessionState();
+  const goal = state.create(request("task"), 0);
+  assert.equal(goal.wallBudgetSec, null);
+  assert.equal(goal.maxTurnsPerWave, 15);
+  assert.equal(goal.maxWaves, 10);
+  assert.equal(goal.waveContextPct, 75);
+  assert.equal(goal.maxQuotaWaits, 3);
+  assert.equal(goal.quotaBackoffSec, 60);
+  goal.tokensUsed = goal.tokenBudget = 200;
+  goal.budgetExceededReason = "tokens";
+  state.transition("budget_limited", 1000);
+  assert.match(state.resume({ maxWaves: 20 })!, /tokens/);
+  assert.equal(state.resume({ tokenBudget: 201 }, 2000), undefined);
+  goal.wallBudgetSec = 2;
+  goal.budgetExceededReason = "wall";
+  state.transition("budget_limited", 3000);
+  assert.match(state.resume({ tokenBudget: 400 })!, /wall/);
+  assert.equal(state.resume({ wallBudgetSec: null }), undefined);
+  goal.currentWave = 10;
+  goal.budgetExceededReason = "max_waves";
+  state.transition("budget_limited");
+  assert.match(state.resume({ maxWaves: 10 })!, /waves/);
+  assert.equal(state.resume({ wavesDisabled: true }), undefined);
+});

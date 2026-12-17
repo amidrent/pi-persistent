@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { maskText, maskToolResult } from "../src/masking/mask.ts";
+import { SessionState } from "../src/state/store.ts";
+
+function fixture(t: TestContext) {
+  const original = process.env.TMPDIR;
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "mask-"));
+  const cwd = path.join(tmp, "project");
+  const sessionId = "session-a";
+  mkdirSync(cwd);
+  process.env.TMPDIR = tmp;
+  t.after(() => {
+    if (original == null) delete process.env.TMPDIR;
+    else process.env.TMPDIR = original;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  const ctx = { cwd, sessionManager: { getSessionId: () => sessionId } } as ExtensionContext;
+  return { tmp, cwd, sessionId, ctx };
+}
+
+test("idle, paused, small and explicitly unmasked outputs do no I/O", t => {
+  const location = fixture(t);
+  const state = new SessionState();
+  const event = { content: [{ type: "text" as const, text: "x".repeat(8000) }] };
+  assert.equal(maskToolResult(event, location.ctx, null), undefined);
+  const goal = state.create({ objective: "work", config: { maskBytes: 0 } });
+  assert.equal(maskToolResult(event, location.ctx, goal), undefined);
+  goal.maskBytes = 8000;
+  assert.equal(maskToolResult(event, location.ctx, goal), undefined);
+  state.transition("paused");
+  goal.maskBytes = 500;
+  assert.equal(maskToolResult(event, location.ctx, goal), undefined);
+  assert.deepEqual(readdirSync(location.tmp), ["project"]);
+  assert.equal(goal.maskedToolOutputs, 0);
+});
+
+test("20 head and 35 tail lines preserve exact bytes and a private external log", t => {
+  const location = fixture(t);
+  const lines = Array.from({ length: 500 }, (_, i) => `line ${i}\n`);
+  const original = lines.join("");
+  const masked = maskText(original, 900, location)!;
+  assert.ok(masked.text.startsWith(lines.slice(0, 20).join("")));
+  assert.ok(masked.text.endsWith(lines.slice(-35).join("")));
+  assert.equal(masked.omittedBytes, Buffer.byteLength(lines.slice(20, -35).join("")));
+  assert.ok(masked.text.includes(`${masked.omittedBytes} bytes omitted`));
+  assert.ok(masked.text.includes(masked.logPath!));
+  assert.equal(path.dirname(masked.logPath!), path.join(location.tmp, "pi-persistent-logs", location.sessionId));
+  assert.equal(statSync(masked.logPath!).mode & 0o777, 0o600);
+  assert.equal(readFileSync(masked.logPath!, "utf8"), original);
+  assert.deepEqual(readdirSync(location.cwd), []);
+});
+
+test("wide multiline 10 MiB and single-line UTF-8 blobs fit and account for every omitted byte", t => {
+  const location = fixture(t);
+  for (const original of [("x".repeat(1024 * 1024) + "\n").repeat(10), "🎵中文é".repeat(3000)]) {
+    const { text, omittedBytes, savedBytes } = maskText(original, 6144, location)!;
+    assert.ok(Buffer.byteLength(text) <= 6144);
+    assert.doesNotMatch(text, /\uFFFD/);
+    assert.equal(Buffer.from(text).toString(), text);
+    const parts = text.split(/\n\[… \d+ bytes omitted\. [^\n]+\]\n/);
+    assert.equal(parts.length, 2);
+    assert.ok(original.startsWith(parts[0]) && original.endsWith(parts[1]));
+    assert.equal(Buffer.byteLength(original) - Buffer.byteLength(parts.join("")), omittedBytes);
+    assert.equal(savedBytes, Buffer.byteLength(original) - Buffer.byteLength(text));
+  }
+});
+
+test("unwritable, redirected and in-workspace log directories degrade safely", t => {
+  const location = fixture(t);
+  const original = "large".repeat(5000);
+  const root = path.join(location.tmp, "pi-persistent-logs");
+  symlinkSync(location.cwd, root);
+  const redirected = maskText(original, 512, location)!;
+  assert.match(redirected.text, /Full log unavailable/);
+  assert.equal(redirected.logPath, undefined);
+  assert.deepEqual(readdirSync(location.cwd), []);
+  process.env.TMPDIR = location.cwd;
+  const inside = maskText(original, 512, location)!;
+  assert.match(inside.text, /inside workspace/);
+  assert.equal(existsSync(path.join(location.cwd, "pi-persistent-logs")), false);
+  const file = path.join(location.tmp, "file");
+  writeFileSync(file, "");
+  process.env.TMPDIR = file;
+  const failed = maskText(original, 512, location)!;
+  assert.match(failed.text, /Full log unavailable/);
+  assert.equal(failed.logPath, undefined);
+});
+
+test("aggregate text masking preserves images, sanitizes session IDs and tracks savings", t => {
+  const location = fixture(t);
+  const goal = new SessionState().create({ objective: "work", config: { maskBytes: 512 } });
+  const image = { type: "image" as const, data: "AA==", mimeType: "image/png" };
+  const part = { type: "text" as const, text: "x".repeat(400) };
+  const masked = maskToolResult({ content: [part, image, part] }, location.ctx, goal)!;
+  assert.equal(masked.content?.length, 2);
+  assert.equal(masked.content?.[1], image);
+  assert.equal(goal.maskedToolOutputs, 1);
+  assert.ok(goal.maskedBytesSaved > 0);
+  const tiny = maskText("🌐".repeat(512), 31, { ...location, sessionId: "../escape" })!;
+  assert.ok(Buffer.byteLength(tiny.text) <= 31);
+  assert.match(tiny.text, /bytes omitted/);
+  assert.doesNotMatch(tiny.logPath!, /escape/);
+  assert.equal(path.dirname(path.dirname(tiny.logPath!)), path.join(location.tmp, "pi-persistent-logs"));
+});
