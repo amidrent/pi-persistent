@@ -6,7 +6,7 @@ import type { GoalEventKind, GoalState } from "../types.ts";
 /** The part of the goal loop used by slash commands and tools. */
 export interface LoopHost {
   readonly pi: Pick<ExtensionAPI, "getFlag" | "on" | "registerCommand" | "registerFlag" |
-    "registerShortcut" | "registerTool" | "setModel">;
+    "registerShortcut" | "registerTool" | "setModel"> & Partial<Pick<ExtensionAPI, "getSettings" | "registerVirtualModel">>;
   readonly state: Pick<SessionState, "cancelPending" | "clear" | "create" | "data" | "forceWaveNextTurn" |
     "goal" | "goalGeneration" | "persistent" | "resume" | "setPersistent" | "transition">;
   readonly wire: Pick<WireAdapter, "allOpenAI" | "ledger">;

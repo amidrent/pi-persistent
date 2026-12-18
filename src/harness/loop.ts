@@ -5,9 +5,11 @@ import type {
   ContextEvent, ContextEventResult, ExtensionAPI, ExtensionContext, SessionStartEvent,
   ToolCallEventResult, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { STATE_TYPE, WAVE_SOURCE, type BudgetReason, type GoalEventKind, type GoalState } from "../types.ts";
+import { STATE_TYPE, WAVE_SOURCE, type BudgetReason, type GoalEventKind, type GoalState, type ToolActivityEntry } from "../types.ts";
+import { resolveAutoWaveThresholdTokens, resolveCompactionSettings } from "../state/pi-config.ts";
 import { activeWallSec, SessionState } from "../state/store.ts";
 import { anchorDigest } from "../model-layer/controls.ts";
+import { syncVirtualModelsFromRegistry } from "../model-layer/virtual-models.ts";
 import { isUnsupportedDisabledEffort400, WireAdapter, type RequestMeta } from "../model-layer/wire.ts";
 import { maskToolResult } from "../masking/mask.ts";
 import { computeWorkspaceFingerprint } from "../verify/fingerprint.ts";
@@ -16,6 +18,7 @@ import { runVerification } from "../verify/runner.ts";
 import { updateStatusBar } from "../ui/render.ts";
 import { applyFlags } from "./commands.ts";
 import type { LoopHost } from "./host.ts";
+import { branchBeforeLatestCompaction, collectToolActivity } from "./invariants.ts";
 import { goalMessage, mechanical, renderCompactGoalContract, waveHandoff } from "./prompts.ts";
 import { recordVerification, syncGoalTools } from "./tools.ts";
 
@@ -24,6 +27,7 @@ type Decision = BoundaryResult | undefined;
 type AtBoundary = { event: AgentBeforeSettleEvent | TurnEndEvent; ctx: Ctx; goal: GoalState };
 interface Turn { id: string; message: AssistantMessage; requestSeq?: number }
 interface ContractAnchor { goalId: string; content: string; anchorDigest: string | null }
+interface PreparedActivity { sessionId: string; goalId: string; tools: ToolActivityEntry[] }
 
 export function tokenDeltaFromUsage(usage?: Partial<Usage>): number {
   if (!usage) return 0;
@@ -40,9 +44,15 @@ function hardLimit(goal: GoalState): BudgetReason | undefined {
   return undefined;
 }
 
-function waveDue(goal: GoalState, ctx: Ctx): boolean {
-  if (goal.wavesDisabled) return false;
-  return goal.turnsInWave >= goal.maxTurnsPerWave || (ctx.getContextUsage()?.percent ?? 0) >= goal.waveContextPct;
+function contextWaveDue(goal: GoalState, ctx: Ctx, settings: unknown): boolean {
+  const usage = ctx.getContextUsage();
+  if (!usage || usage.tokens == null || !(usage.contextWindow > 0)) return false;
+  if (goal.waveContextPct === "auto") {
+    const compaction = resolveCompactionSettings(settings, ctx.model);
+    return usage.tokens >= resolveAutoWaveThresholdTokens(usage.contextWindow, compaction);
+  }
+  if (usage.percent === null) return false;
+  return (usage.percent ?? usage.tokens / usage.contextWindow * 100) >= goal.waveContextPct;
 }
 
 function isContract(message?: ContextEvent["messages"][number]): boolean {
@@ -56,9 +66,33 @@ function summaryIndex(messages: ContextEvent["messages"]): number {
   return -1;
 }
 
-function toolWaveDue(at: AtBoundary): boolean {
-  return at.event.type === "turn_end" && at.event.outcome === "completed" &&
-    at.event.toolResults.length > 0 && waveDue(at.goal, at.ctx);
+// Pi projects the latest summary, then retained entries, then post-compaction messages.
+// Count actual contributions (including context edits), not raw branch positions.
+function boundaryPosition(ctx: Ctx): number {
+  const projection = ctx.sessionManager.buildSessionProjection?.();
+  const compaction = projection?.entries[0]?.sourceEntry;
+  if (!projection || compaction?.type !== "compaction") return 0;
+  const counts = new Map<string, number>();
+  for (const { sourceEntry, messages } of projection.entries) {
+    if (messages.length) counts.set(sourceEntry.id, messages.filter(m => m.role !== "system").length);
+  }
+  let position = 0;
+  for (const entry of ctx.sessionManager.getBranch()) {
+    position += counts.get(entry.id) ?? 0;
+    if (entry.id === compaction.id) return position;
+  }
+  return 0;
+}
+
+function contractPosition(ctx: Ctx, messages: ContextEvent["messages"], summary: number): number {
+  let at = Math.min(Math.max(summary + 1, boundaryPosition(ctx)), messages.length);
+  while (at < messages.length) {
+    const message = messages[at];
+    const guard = message.role === "custom" && message.customType === "darkfactory-compaction-guard";
+    if (message.role !== "toolResult" && !guard) break;
+    at++;
+  }
+  return at;
 }
 
 function visible(message?: AssistantMessage): string {
@@ -125,6 +159,7 @@ export class GoalLoop implements LoopHost {
   private lastFallbackAssistantId?: string;
   private fallbackRetriedTurnSeqs = new Set<number>();
   private postCompactContractAnchor?: ContractAnchor;
+  private preparedActivity?: PreparedActivity;
   private unsubscribe?: () => void;
   private rpc = false;
 
@@ -175,6 +210,7 @@ export class GoalLoop implements LoopHost {
   }
 
   private restore(ctx: Ctx, reason: SessionStartEvent["reason"] | "tree"): void {
+    this.preparedActivity = undefined;
     this.rpc = ctx.mode === "rpc";
     const { paused, restored } = this.state.restore(ctx.sessionManager, reason);
     this.wire.reset();
@@ -212,15 +248,22 @@ export class GoalLoop implements LoopHost {
   private compact(ctx: Ctx, fromExtension: boolean): void {
     this.wire.reset();
     const goal = this.state.goal;
-    this.postCompactContractAnchor = goal?.status === "active" && !fromExtension
-      ? { goalId: goal.id, content: renderCompactGoalContract(goal), anchorDigest: null } : undefined;
+    const prepared = this.preparedActivity;
+    this.preparedActivity = this.postCompactContractAnchor = undefined;
+    if (goal?.status === "active" && !fromExtension) {
+      const recentTools = prepared?.goalId === goal.id && prepared.sessionId === ctx.sessionManager.getSessionId()
+        ? prepared.tools : collectToolActivity(branchBeforeLatestCompaction(ctx.sessionManager.getBranch()));
+      const content = renderCompactGoalContract(goal, { recentTools, includeVerify: true });
+      this.postCompactContractAnchor = { goalId: goal.id, content, anchorDigest: null };
+    }
     this.persist(ctx);
   }
 
-  private context(event: ContextEvent): ContextEventResult | undefined {
+  private context(event: ContextEvent, ctx: Ctx): ContextEventResult | undefined {
     const anchor = this.postCompactContractAnchor;
     const goal = this.state.goal;
     if (!anchor || goal?.status !== "active" || anchor.goalId !== goal.id) return undefined;
+    if (event.messages.some(isContract)) return undefined;
     const messages = event.messages.slice();
     const index = summaryIndex(messages);
     const digest = index < 0 ? null : anchorDigest(messages[index]);
@@ -229,8 +272,7 @@ export class GoalLoop implements LoopHost {
       return undefined;
     }
     anchor.anchorDigest = digest;
-    if (isContract(messages[index + 1])) return undefined;
-    messages.splice(index + 1, 0, {
+    messages.splice(contractPosition(ctx, messages, index), 0, {
       role: "custom", customType: "pi-persistent-contract", content: anchor.content,
       display: false, timestamp: messages[index].timestamp,
     });
@@ -276,6 +318,12 @@ export class GoalLoop implements LoopHost {
       this.activeGoalThisTurnId === goal.id && event.outcome !== "aborted";
   }
 
+  private waveDue(goal: GoalState, ctx: Ctx): boolean {
+    if (goal.wavesDisabled) return false;
+    if (goal.maxTurnsPerWave > 0 && goal.turnsInWave >= goal.maxTurnsPerWave) return true;
+    return contextWaveDue(goal, ctx, this.pi.getSettings?.());
+  }
+
   private async turnEnd(event: TurnEndEvent, ctx: Ctx): Promise<Decision> {
     if (event.message.role !== "assistant") return undefined;
     this.lastTurn = { id: event.messageEntryId, message: event.message, requestSeq: this.wire.lastRequestMeta?.requestSeq };
@@ -289,7 +337,7 @@ export class GoalLoop implements LoopHost {
     const at = { goal, event, ctx };
     const budget = hardLimit(goal);
     if (budget) return this.limit(at, budget);
-    if (toolWaveDue(at)) {
+    if (event.outcome === "completed" && event.toolResults.length > 0 && this.waveDue(goal, ctx)) {
       const rotated = await this.rotate(at);
       if (rotated || this.state.goal !== goal || goal.status !== "active") return rotated;
     }
@@ -301,7 +349,10 @@ export class GoalLoop implements LoopHost {
     const { goal, event, ctx } = at;
     if (goal.maxWaves > 0 && goal.currentWave >= goal.maxWaves) return this.limit(at, "max_waves");
     if (event.entries.some(entry => entry.type === "compaction")) return undefined;
-    const summary = await this.operation(signal => waveHandoff(goal, ctx.cwd, visible(this.lastTurn?.message), signal));
+    const recentTools = collectToolActivity(ctx.sessionManager.getBranch(), event.entries);
+    const summary = await this.operation(signal => waveHandoff(goal, {
+      cwd: ctx.cwd, text: visible(this.lastTurn?.message), signal, recentTools,
+    }));
     if (!summary || this.state.goal !== goal || goal.status !== "active") return undefined;
     const exhausted = hardLimit(goal);
     if (exhausted) return this.limit(at, exhausted);
@@ -392,7 +443,7 @@ export class GoalLoop implements LoopHost {
   private async continueGoal(at: AtBoundary): Promise<Decision> {
     const { goal, event, ctx } = at;
     const generation = this.state.goalGeneration;
-    if (this.state.forceWaveNextTurn || waveDue(goal, ctx)) {
+    if (this.state.forceWaveNextTurn || this.waveDue(goal, ctx)) {
       const rotated = await this.rotate(at);
       if (rotated || generation !== this.state.goalGeneration || ctx.hasPendingMessages()) return rotated;
     }
@@ -490,18 +541,32 @@ export class GoalLoop implements LoopHost {
   register(): void {
     const { pi, wire, state } = this;
     pi.on("session_start", (event, ctx) => {
+      if (typeof pi.registerVirtualModel === "function" && typeof ctx.modelRegistry?.find === "function") {
+        syncVirtualModelsFromRegistry(pi, ctx.modelRegistry);
+      }
       this.restore(ctx, event.reason);
       this.terminal(ctx);
     });
     pi.on("session_tree", (_event, ctx) => this.restore(ctx, "tree"));
-    pi.on("session_before_switch", () => state.cancelPending());
-    pi.on("session_shutdown", () => {
+    const leaveSession = () => {
+      this.preparedActivity = undefined;
       state.cancelPending();
+    };
+    pi.on("session_before_switch", leaveSession);
+    pi.on("session_shutdown", () => {
+      leaveSession();
       this.unsubscribe?.();
       this.unsubscribe = undefined;
     });
+    pi.on("session_before_compact", (event, ctx) => {
+      const goal = state.goal;
+      this.preparedActivity = !event.signal.aborted && goal?.status === "active" ? {
+        sessionId: ctx.sessionManager.getSessionId(), goalId: goal.id, tools: collectToolActivity(event.branchEntries),
+      } : undefined;
+    });
+    pi.on("session_compact_failed", () => { this.preparedActivity = undefined; });
     pi.on("session_compact", (event, ctx) => this.compact(ctx, event.fromExtension));
-    pi.on("context", event => this.context(event));
+    pi.on("context", (event, ctx) => this.context(event, ctx));
     pi.on("input", (_event, ctx) => this.cancel(ctx));
     pi.on("before_agent_start", () => { wire.userTurnSeq++; });
     pi.on("agent_start", (_event, ctx) => this.cancel(ctx));

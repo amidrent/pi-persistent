@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0 — 2026-12-18
+
+- Rotate new goals by context usage instead of every 15 turns. `--wave-context auto` uses Pi's effective compaction reserve. `--wave-turns 0` disables the turn trigger; `--max-turns` remains an alias.
+- Adjust wave triggers on `/goal resume` without resetting exhausted limits. Version 1 snapshots retain their original settings.
+- Inherit Astra context, output and input limits before the first response, including JSONC model definitions and overrides. Refresh changed metadata from Pi's registry at session start.
+- Preserve the full verification summary, recent masked-log pointers and a bounded index of tool activity across compaction and wave handoffs. Anchor the frozen contract after retained messages and the optional compaction guard.
+- Check both extension orders with Pi's serialized WebSocket delta comparison and add two consumer-boundary mutation tests.
+
 ## 1.0.2 — 2026-12-17
 
 - Update GitHub repository, homepage, bugs, author, and install docs to `amidrent/pi-persistent`.

@@ -98,7 +98,7 @@ function words(source: string): Word[] {
 
 type Option = (request: GoalRequest, value: string) => void;
 const booleanFlags = new Set(["persistent", "no-persistent", "no-waves", "replace"]);
-const resumeFlags = new Set(["wall", "tokens", "waves", "no-waves"]);
+const resumeFlags = new Set(["wall", "tokens", "waves", "no-waves", "wave-turns", "max-turns", "wave-context"]);
 const repeated = new Set(["verify", "deliverable"]);
 
 const options = new Map<string, Option>([
@@ -122,8 +122,10 @@ const options = new Map<string, Option>([
     r.config.wavesDisabled = false;
   }],
   ["no-waves", r => { r.config.wavesDisabled = true; }],
-  ["max-turns", (r, v) => { r.config.maxTurnsPerWave = integer(v); }],
-  ["wave-context", (r, v) => { r.config.waveContextPct = integer(v.replace(/%$/, ""), 1, 100); }],
+  ["wave-turns", (r, v) => { r.config.maxTurnsPerWave = integer(v, 0); }],
+  ["wave-context", (r, v) => {
+    r.config.waveContextPct = v.trim().toLowerCase() === "auto" ? "auto" : integer(v.replace(/%$/, ""), 1, 100);
+  }],
   ["no-progress", (r, v) => { r.config.maxNoProgress = integer(v); }],
   ["mask-bytes", (r, v) => { r.config.maskBytes = integer(v, 0); }],
   ["quota-waits", (r, v) => { r.config.maxQuotaWaits = integer(v, 0); }],
@@ -152,9 +154,10 @@ function flagValue(name: string, inline: string | undefined, rest: Word[]): stri
 }
 
 function flagHandler(name: string, resume: boolean, seen: Set<string>): Option {
-  const apply = options.get(name);
+  const canonical = name === "max-turns" ? "wave-turns" : name;
+  const apply = options.get(canonical);
   if (!apply || (resume && !resumeFlags.has(name))) throw new Error(`Unexpected option --${name}.`);
-  const key = name.replace(/^no-(waves|persistent)$/, "$1");
+  const key = canonical.replace(/^no-(waves|persistent)$/, "$1");
   if (seen.has(key) && !repeated.has(name)) throw new Error(`Duplicate or conflicting --${name}.`);
   seen.add(key);
   return apply;
@@ -206,7 +209,7 @@ function parseGoalWords(args: Word[]): GoalCommand {
   if (first === "statusbar") return statusBar(args);
   if (first === "resume") {
     const { objective, config } = parseFlags(args.slice(1), true);
-    if (objective) throw new Error("Use /goal resume [--tokens N] [--wall D] [--waves N|--no-waves].");
+    if (objective) throw new Error("Use /goal resume [--tokens N] [--wall D] [--waves N|--no-waves] [--wave-turns N] [--wave-context auto|N%].");
     return { kind: "resume", limits: config };
   }
   if (simpleCommand(first)) {

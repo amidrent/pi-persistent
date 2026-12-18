@@ -53,6 +53,8 @@ Reload Pi and check the package list again.
 
 Use `/persist on`, press **Alt+Shift+P**, start Pi with `--persistent`, or select `openai/gpt-6.3-astra-persistent` or `openai-codex/gpt-6.3-astra-persistent`. The virtual models appear in the model picker and RPC catalog when the provider is available. Each routes only to its own provider's physical `gpt-6.3-astra`.
 
+Run `pi --list-models astra` to compare the physical and virtual entries. Before the first response, each alias inherits the context window, output limit and input types from its own provider. Stock Astra shows `272K` / `128K`. In `models.json`, a custom `models` entry **replaces** the defaults, so setting only `contextWindow` to `1000000` yields `1M` / `16.4K` and text input. Use `modelOverrides` instead to change only the window and keep `128K` output and image input. The aliases sync with Pi's live registry on session start without switching models.
+
 | Control | Effect |
 | --- | --- |
 | `/persist` or `/persist on\|off` | Toggle or set mode. Off switches an owned virtual model back to physical Astra. |
@@ -77,7 +79,7 @@ Persistent reasoning by itself does not create an autonomous goal. The renewable
 
 Developer instructions are added at stable positions on the wire. A renewal or deactivation adds a new notice. The leading prompt and saved conversation stay free of these controls. Previously activated windows replay their history until reset. Idle sessions that never enabled the mode pass through unchanged.
 
-The wire value `disabled` is intentional. Both the local contract suite (95/95 tests, 98.88% line coverage, 5/5 killed mutations) and live authenticated `GPT-6.3 Astra` sessions verified `HTTP 200` responses, outgoing wire framing (`reasoning.effort: "disabled"`, `<persistent_mode>` developer block, no `clock` or `configuration_update` on ChatGPT sign-in), and `97.0%–99.5%` consecutive-turn prompt cache hits across interactive TUI and RPC/IDE clients.
+The wire value `disabled` is intentional. The 1.0 release recorded HTTP 200 responses and 97.0%–99.5% consecutive-turn prompt cache hits in authenticated Astra sessions. Those measurements are not a guarantee for a different session or release. The 1.1 tests check the exact serialized prefix with Pi's WebSocket comparator, not a hosted provider's cache-hit rate.
 
 ## Benchmark (`Codex Persistent` vs `Pi Persistent`)
 
@@ -113,7 +115,8 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) for per-task breakdowns, cache-hit an
 | `--verify "command"`, `--deliverable path` | Repeat either. All commands must exit zero and all artifacts must exist and be nonempty. |
 | `--verify-timeout 120s` | One deadline for fingerprinting, commands, artifact checks and the final fingerprint. |
 | `--tokens N`, `--wall 2h` | Unlimited by default. Accounting includes tool turns and cache tokens. Pauses and quota waits are excluded from active wall time. |
-| `--max-turns 15`, `--wave-context 75` | Rotate after 15 turns or 75% context usage. |
+| `--wave-turns 0` | No turn-count rotation by default. A positive integer rotates after that many assistant turns, not tool calls. `--max-turns` is an alias; use only one spelling. |
+| `--wave-context auto` | Rotate near Pi's compaction threshold. Use an integer from `1` to `100`, optionally followed by `%`, for a fixed percentage of the full window. |
 | `--waves 10`, `--no-waves` | Start at wave 1. Zero means unlimited waves. Disabling automatic rotation still allows manual rotation. |
 | `--no-progress 3` | Block on repeated normalized verification failures, repeated unchanged prose or empty replies. |
 | `--quota-waits 3`, `--quota-backoff 60s` | Retry quota errors from an idle timer with increasing delays capped at four times the base. Zero waits disables retries. |
@@ -121,13 +124,21 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) for per-task breakdowns, cache-hit an
 
 Without mechanical checks, completion requires `update_goal` after a review of the actual results. With checks, premature completion fails and Pi can finish automatically at settlement. Other provider errors block the goal. A reload pauses active pursuit. Resume, fork and tree navigation recover the latest valid snapshot on the selected branch.
 
+### When a wave rotates
+
+By default, a long sequence of tool calls can stay in the same wave. `auto` rotates when estimated usage reaches 85% of `contextWindow - reserveTokens`, rounded down. For a 1,000,000-token window with 400,000 reserved, that is **510,000 tokens**. Pi's current settings for the selected model take precedence over the global reserve, then the 16,384-token default. A virtual selection does not use an override for the physical model. If automatic compaction is off or the reserve consumes the whole window, the threshold is 75% of the full window. Unknown usage after compaction does not trigger a context-based wave.
+
+Saved goals keep their original triggers, including the 1.0.2 defaults of 15 turns and 75%. Change them on resume with `/goal resume --wave-turns 0 --wave-context auto`. This does not reset turn counts or lift exhausted budgets. To opt into the previous behavior for a new goal, pass `--wave-turns 15 --wave-context 75%`.
+
+After Pi compacts an active goal, a fixed copy of the objective, checks, deliverables, budget usage and latest verification evidence follows the retained conversation. Wave handoffs carry the same evidence. Both can include up to five recent masked-log paths and a short index of up to ten tool calls, prioritizing unresolved ones. The index contains only tool names, call IDs and statuses, never arguments or output. Recheck the files and rerun relevant checks before relying on past results.
+
 ### Verification and privacy
 
 `--verify` runs trusted shell commands with your permissions in the workspace. Commands can run more than once. Keep them repeatable and keep secrets out of goals, commands and logs. The extension stops at the first failed command, captures up to 1 MiB of combined output and checks artifacts **after** commands finish. Deliverable paths must be relative and stay inside the workspace, including nested symbolic links.
 
 The SHA-256 fingerprint covers Git state and changed content, or a sorted walk outside Git, plus explicitly listed artifacts even when ignored by Git. Files over 10 MiB, walks over 20,000 entries and other incomplete observations disable reuse of both passes and failures. Name ignored inputs explicitly when they affect a check. External services are outside the fingerprint. Resume a blocked goal to retry after a change outside the workspace.
 
-Oversized text observations keep up to 20 leading and 35 trailing lines, with UTF-8-safe byte trimming. Full logs are private files under `<os.tmpdir()>/pi-persistent-logs/<sessionId>/` outside the workspace. Very small limits can omit the log path. Logs may contain sensitive output and remain until removed or cleaned by the operating system.
+Oversized text observations keep up to 20 leading and 35 trailing lines, with UTF-8-safe byte trimming. Full logs are private files under `<os.tmpdir()>/pi-persistent-logs/<sessionId>/` outside the workspace. Very small limits can omit the path from the shortened observation. Recent paths can still appear in goal snapshots and model context. Logs may contain sensitive output and remain until removed or cleaned by the operating system.
 
 ### Cancellation and RPC
 
@@ -146,11 +157,11 @@ npm install --no-save --no-package-lock --include=dev \
   @earendil-works/pi-ai@1.10.0 @earendil-works/pi-tui@1.10.0 typebox@1.3.27
 npm run typecheck
 npm test
-node --test --experimental-test-coverage dist-test/test/{controls,loop,masking,parse,pbt,render,verify,wire}.test.js
+node --test --experimental-test-coverage dist-test/test/{controls,invariants,loop,masking,parse,pbt,pi-config,render,verify,wire}.test.js
 npm run check
 npm run test:mutants
 ```
 
-The load check intentionally searches for a nonexistent model. The mutation runner uses a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The RPC tests install into temporary profiles and use only loopback HTTP. No hosted model credentials are required.
+The load check intentionally searches for a nonexistent model. The mutation runner uses a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. See the [1.1 specification](docs/SPEC_V1_1.md) and [implementation tickets](docs/TICKETS_V1_1.md) for the seven mutations and acceptance criteria.
 
 MIT licensed. See [LICENSE](LICENSE).

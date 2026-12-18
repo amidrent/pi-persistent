@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { maskText, maskToolResult } from "../src/masking/mask.ts";
-import { SessionState } from "../src/state/store.ts";
+import { restoreFromBranch, SessionState } from "../src/state/store.ts";
 
 function fixture(t: TestContext) {
   const original = process.env.TMPDIR;
@@ -37,6 +39,51 @@ test("idle, paused, small and explicitly unmasked outputs do no I/O", t => {
   assert.equal(maskToolResult(event, location.ctx, goal), undefined);
   assert.deepEqual(readdirSync(location.tmp), ["project"]);
   assert.equal(goal.maskedToolOutputs, 0);
+  assert.deepEqual(goal.recentMaskedLogs, []);
+});
+
+test("masked pointers use printable names, move repeated paths to the end and keep the five newest", t => {
+  const location = fixture(t);
+  const state = new SessionState();
+  const goal = state.create({ objective: "work", config: { maskBytes: 512 } });
+  const content = [{ type: "text" as const, text: "x".repeat(8000) }];
+  const ids = Array.from({ length: 6 }, () => crypto.randomUUID());
+  // Recreate a removed log with its original name to exercise path deduplication.
+  const sequence = [...ids, ids[1]];
+  const uuid = t.mock.method(crypto, "randomUUID", () => sequence.shift()!);
+  syncBuiltinESMExports();
+  t.after(() => { uuid.mock.restore(); syncBuiltinESMExports(); });
+  for (const toolName of ["oldest", "second", "", "\x00\t\x7f", "  re\nad ", "x".repeat(80)]) {
+    assert.ok(maskToolResult({ content, toolName }, location.ctx, goal));
+  }
+  const logs = goal.recentMaskedLogs!;
+  assert.deepEqual(logs.map(r => r.tool), ["second", "tool", "tool", "read", "x".repeat(64)]);
+  assert.deepEqual(logs.map(r => path.basename(r.path, ".log")), ids.slice(1));
+  rmSync(logs[0].path);
+  const masked = maskToolResult({ content, toolName: "replacement" }, location.ctx, goal);
+  const part = masked?.content?.[0];
+  assert.equal(part?.type, "text");
+  const savedBytes = 8000 - Buffer.byteLength(part.text);
+  assert.deepEqual(goal.recentMaskedLogs, [...logs.slice(1), { tool: "replacement", path: logs[0].path, savedBytes }]);
+  assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+});
+
+test("a real log path longer than 512 characters cannot invalidate terminal snapshots", t => {
+  const { tmp, ctx, sessionId } = fixture(t);
+  const deep = path.join(tmp, ...Array(5).fill("d".repeat(105)));
+  mkdirSync(deep, { recursive: true });
+  process.env.TMPDIR = deep;
+  const state = new SessionState();
+  const goal = state.create({ objective: "work", config: { maskBytes: 1024 } });
+  const content = [{ type: "text" as const, text: "x".repeat(8000) }];
+  assert.ok(maskToolResult({ content, toolName: "bash" }, ctx, goal));
+  assert.equal(readdirSync(path.join(deep, "pi-persistent-logs", sessionId)).length, 1);
+  assert.equal(goal.maskedToolOutputs, 1);
+  assert.deepEqual(goal.recentMaskedLogs, []);
+  for (const status of ["budget_limited", "complete"] as const) {
+    state.transition(status);
+    assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+  }
 });
 
 test("20 head and 35 tail lines preserve exact bytes and a private external log", t => {

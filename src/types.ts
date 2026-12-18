@@ -20,16 +20,22 @@ export interface VerificationConfig {
   verifyTimeoutSec: number;
 }
 
+export type WaveContext = "auto" | number;
+export interface MaskedLogRef { tool: string; path: string; savedBytes: number }
+export interface ToolActivityEntry { tool: string; callId: string; status: "ok" | "error" | "unresolved" }
+
 export interface Limits {
   tokenBudget: number | null;
   wallBudgetSec: number | null;
   maxWaves: number;
   wavesDisabled: boolean;
+  maxTurnsPerWave?: number;
+  waveContextPct?: WaveContext;
 }
 
 interface GoalConfig extends VerificationConfig, Limits {
   maxTurnsPerWave: number;
-  waveContextPct: number;
+  waveContextPct: WaveContext;
   maxNoProgress: number;
   maskBytes: number;
   quotaBackoffSec: number;
@@ -59,6 +65,7 @@ export interface GoalState extends GoalConfig {
   totalContinuations: number;
   maskedToolOutputs: number;
   maskedBytesSaved: number;
+  recentMaskedLogs?: MaskedLogRef[];
   quotaWaits: number;
   nextRetryAt: number | null;
   noProgressStreak: number;

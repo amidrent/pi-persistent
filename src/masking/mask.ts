@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ExtensionContext, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import type { GoalState } from "../types.ts";
+import { MAX_MASKED_LOGS, MAX_MASKED_TOOL_CHARS, normalizeMaskedLogRef } from "../state/store.ts";
 
 interface LogLocation { cwd: string; sessionId: string }
 interface Log { path?: string; error?: string }
@@ -83,8 +84,17 @@ export function maskText(text: string, limit: number, location: LogLocation) {
   return { text: result, omittedBytes, logPath: log.path, savedBytes: bytes.length - Buffer.byteLength(result) };
 }
 
+function rememberLog(goal: GoalState, toolName: string | undefined, path: string, savedBytes: number): void {
+  const tool = toolName?.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, MAX_MASKED_TOOL_CHARS) || "tool";
+  const ref = normalizeMaskedLogRef({ tool, path, savedBytes });
+  if (!ref) return;
+  const logs = (goal.recentMaskedLogs ?? []).filter(log => log.path !== path);
+  logs.push(ref);
+  goal.recentMaskedLogs = logs.slice(-MAX_MASKED_LOGS);
+}
+
 export function maskToolResult(
-  event: Pick<ToolResultEvent, "content">, ctx: ExtensionContext, goal: GoalState | null,
+  event: Pick<ToolResultEvent, "content"> & { toolName?: string }, ctx: ExtensionContext, goal: GoalState | null,
 ): ToolResultEventResult | undefined {
   if (goal?.status !== "active" || goal.maskBytes <= 0) return undefined;
   const parts = event.content.filter(c => c.type === "text");
@@ -95,6 +105,7 @@ export function maskToolResult(
   if (!masked) return undefined;
   goal.maskedToolOutputs++;
   goal.maskedBytesSaved += masked.savedBytes;
+  if (masked.logPath) rememberLog(goal, event.toolName, masked.logPath, masked.savedBytes);
   const first = event.content.findIndex(c => c.type === "text");
   const content = event.content.filter((c, index) => c.type !== "text" || index === first);
   return { content: content.map(c => c.type === "text" ? { type: "text", text: masked.text } : c) };

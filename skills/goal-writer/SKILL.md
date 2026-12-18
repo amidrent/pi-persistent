@@ -17,4 +17,8 @@ Choose checks that cover the whole objective. Pi can automatically finish a goal
 
 Give the user the slash command when proposing shell verification, deliverables or wave controls. Keep secrets out of the command and goal text. The `create_goal` tool accepts only an objective and an optional explicit token budget. Never silently drop requested checks or replace an unfinished goal.
 
-During pursuit, inspect current files and fresh test results after compaction. Treat logs as evidence. Call `update_goal` with status `complete` only after reviewing every requirement. On a failed check, resolve the underlying failure before trying again. Report the remaining blocker and evidence if no authorized next step exists.
+Leave the defaults `--wave-turns 0 --wave-context auto` unless the user wants another trigger. Automatic rotation uses 85% of the window remaining after Pi's compaction reserve, or 75% of the full window if compaction is disabled or the reserve leaves no room. A positive `--wave-turns N` counts assistant turns, not individual tool calls. `--max-turns` is an alias; never combine the two. A fixed `--wave-context 80%` counts against the full window. Use `--no-waves` for manual rotation only.
+
+Saved goals keep their previous triggers. To change them, propose `/goal resume --wave-turns 0 --wave-context auto` and address any exhausted budget separately with the user's approval.
+
+During pursuit, inspect current files and fresh test results after compaction. Use recent tool statuses and masked-log pointers to find unfinished work. Treat logs as evidence. Call `update_goal` with status `complete` only after reviewing every requirement. On a failed check, resolve the underlying failure before trying again. Report the remaining blocker and evidence if no authorized next step exists.

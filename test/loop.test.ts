@@ -2,17 +2,25 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test, { type TestContext } from "node:test";
+import test, { after, type TestContext } from "node:test";
+import { runInNewContext } from "node:vm";
 import { setTimeout as delay } from "node:timers/promises";
 import { Agent, type AgentMessage, type AgentToolResult, type BeforeToolCallResult } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, type AssistantMessageEventStream, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
-import type { BoundaryResult, ExtensionAPI, ExtensionContext, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
+import type {
+  BoundaryResult, ContextEvent, ExtensionAPI, ExtensionContext, ExtensionVirtualModel, SessionBoundaryDraft,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerCommands } from "../src/harness/commands.ts";
 import { GoalLoop, tokenDeltaFromUsage } from "../src/harness/loop.ts";
 import { registerTools } from "../src/harness/tools.ts";
+import { registerVirtualModels } from "../src/model-layer/virtual-models.ts";
 import { restoreFromBranch } from "../src/state/store.ts";
 import { EVENT_TYPE, STATE_TYPE, WAVE_SOURCE, type PersistedSnapshot } from "../src/types.ts";
+
+const agentDir = mkdtempSync(path.join(os.tmpdir(), "loop-agent-"));
+process.env.PI_CODING_AGENT_DIR = agentDir;
+after(() => rmSync(agentDir, { recursive: true, force: true }));
 
 const model: Model<"openai-responses"> = {
   api: "openai-responses", id: "gpt-6.3-astra", provider: "openai", name: "Astra", input: ["text"],
@@ -61,7 +69,9 @@ class Host {
   idle = true;
   pending = false;
   oauth = false;
-  percent = 0;
+  settings: unknown = {};
+  usage: ReturnType<ExtensionContext["getContextUsage"]> = { tokens: 0, contextWindow: model.contextWindow, percent: 0 };
+  readonly virtuals: ExtensionVirtualModel[] = [];
   aborted = 0;
   switchTo?: Model<Api>;
   last = assistant();
@@ -72,6 +82,7 @@ class Host {
     const pi = this.buildPi();
     this.loop = new GoalLoop(pi);
     this.ctx = this.buildContext(mode);
+    registerVirtualModels(pi);
     registerCommands(this.loop);
     registerTools(this.loop);
     this.loop.register();
@@ -89,6 +100,8 @@ class Host {
       registerCommand: (name: string, command: { handler: Command }) => this.commands.set(name, command.handler),
       registerFlag: () => undefined,
       getFlag: (name: string) => this.flags.get(name),
+      getSettings: () => this.settings,
+      registerVirtualModel: (alias: ExtensionVirtualModel) => this.virtuals.push(alias),
       registerShortcut: (name: string, item: { handler: Host["shortcut"] }) => {
         assert.equal(name, "alt+shift+p");
         this.shortcut = item.handler;
@@ -109,7 +122,7 @@ class Host {
       mode, cwd: this.cwd, model, hasUI: mode !== "print", thinkingLevel: "low",
       modelRegistry: { isUsingOAuth: () => this.oauth, find: () => model },
       isIdle: () => this.idle, abort: () => { this.aborted++; }, hasPendingMessages: () => this.pending,
-      getContextUsage: () => ({ percent: this.percent }),
+      getContextUsage: () => this.usage,
       sessionManager: { getBranch: () => this.branch, getSessionId: () => "loop" },
       ui: {
         setStatus: (key: string, value: string | undefined) => this.statuses.push([key, value]),
@@ -123,6 +136,9 @@ class Host {
     } as unknown as ExtensionContext;
   }
 
+  useTokens(tokens: number | null, contextWindow = model.contextWindow) {
+    this.usage = { tokens, contextWindow, percent: tokens === null ? null : tokens / contextWindow * 100 };
+  }
   get state() { return this.loop.state; }
   get goal() { return this.state.goal!; }
   file(name: string) { return path.join(this.cwd, name); }
@@ -378,10 +394,10 @@ test("token delta prefers finite total and never counts reasoning twice", () => 
   assert.equal(tokenDeltaFromUsage(), 0);
 });
 
-function toolRequest(): AssistantMessage {
+function toolRequest(ids = ["a", "b"]): AssistantMessage {
   const message = assistant();
   message.stopReason = "toolUse";
-  message.content = ["a", "b"].map(id => ({ type: "toolCall", id, name: "probe", arguments: {} }));
+  message.content = ids.map(id => ({ type: "toolCall", id, name: "probe", arguments: {} }));
   return message;
 }
 
@@ -470,6 +486,132 @@ test("expired wall budget is scoped to the active turn and resume must cover the
   assert.equal(h.goal.wallBudgetSec, null);
 });
 
+function waveDraft(decision?: BoundaryResult) {
+  return decision?.entries?.find(entry => entry.type === "compaction");
+}
+
+test("session_start syncs changed virtual metadata without a model switch or a session write", t => {
+  const h = new Host(t);
+  assert.equal(h.virtuals.length, 3); // Two initial aliases and one differing physical model.
+  assert.equal(h.virtuals[2].contextWindow, model.contextWindow);
+  h.fire("session_start", { reason: "startup" });
+  assert.equal(h.virtuals.length, 3);
+  h.ctx.modelRegistry.find = () => ({ ...model, maxTokens: 65536 });
+  h.fire("session_start", { reason: "resume" });
+  assert.equal(h.virtuals.length, 4);
+  assert.equal(h.virtuals[3].maxTokens, 65536);
+  assert.equal(h.switchTo, undefined);
+  assert.deepEqual(h.branch, []);
+});
+
+test("30 consecutive single-tool turns preserve the default wave and the stable wire window", async t => {
+  const h = new Host(t);
+  await h.command("on", "persist");
+  await h.command("work");
+  assert.ok(h.request()); // Bootstrap the physical route before measuring resets.
+  const reset = t.mock.method(h.loop.wire, "reset");
+  for (let i = 1; i <= 30; i++) {
+    h.useTokens(i * 1000);
+    const decision = await h.turn(toolRequest([`call${i}`]), { tools: 1 });
+    assert.equal(waveDraft(decision), undefined);
+    assert.equal(snapshot(decision).goal?.turnsInWave, i);
+  }
+  assert.equal(h.goal.currentWave, 1);
+  assert.equal(h.goal.turnsInWave, 30);
+  assert.equal(h.goal.totalTurns, 30);
+  assert.equal(reset.mock.callCount(), 0);
+});
+
+test("a multi-tool assistant turn counts once; wave-turns 15 opts back into the old trigger", async t => {
+  const h = new Host(t);
+  await h.command("task");
+  assert.equal(waveDraft(await h.turn(toolRequest(), { tools: 2 })), undefined);
+  assert.deepEqual([h.goal.currentWave, h.goal.turnsInWave, h.goal.totalTurns], [1, 1, 1]);
+  await h.command("--replace --wave-turns 15 task");
+  for (let i = 1; i <= 15; i++) {
+    const draft = waveDraft(await h.turn(toolRequest(), { tools: 2 }));
+    assert.equal(!!draft, i === 15);
+  }
+  assert.deepEqual([h.goal.currentWave, h.goal.turnsInWave, h.goal.totalTurns], [2, 0, 15]);
+});
+
+async function checkAutoBoundary(h: Host, contextWindow: number, threshold: number) {
+  await h.command("task");
+  for (const tokens of [null, threshold - 1, threshold]) {
+    h.useTokens(tokens, contextWindow);
+    const decision = await h.turn(toolRequest(["one"]), { tools: 1 });
+    const draft = waveDraft(decision);
+    if (tokens === threshold) {
+      assert.equal(draft?.type, "compaction");
+      assert.equal(draft.firstKeptEntryId, null);
+      assert.equal(decision?.continue, true);
+      assert.equal(h.goal.currentWave, 2);
+    } else {
+      assert.equal(draft, undefined);
+      assert.equal(h.goal.currentWave, 1);
+    }
+  }
+}
+
+test("auto context rotates exactly at 510000 tokens with a 1M window and 400000 reserved", async t => {
+  const h = new Host(t);
+  h.settings = { compaction: { reserveTokens: 400000 } };
+  await checkAutoBoundary(h, 1000000, 510000);
+});
+
+test("auto boundaries match Pi defaults, alternative reserves, disabled compaction and oversized reserves", async t => {
+  for (const [contextWindow, threshold, compaction] of [
+    [272000, 217273, undefined], [400000, 326073, {}], [1000000, 680000, { reserveTokens: 200000 }],
+    [1000000, 822147, { reserveTokens: 32768 }], [1000000, 750000, { enabled: false }],
+    [200000, 150000, { reserveTokens: 400000 }],
+  ] as const) {
+    const h = new Host(t);
+    h.settings = { compaction };
+    await checkAutoBoundary(h, contextWindow, threshold);
+  }
+});
+
+test("auto uses only the selected virtual model override, never a physical fallback", async t => {
+  for (const virtualOverride of [false, true]) {
+    const h = new Host(t);
+    h.ctx.model = { ...model, api: "pi-virtual", id: `${model.id}-persistent` };
+    const modelOverrides: Record<string, unknown> = { [`openai/${model.id}`]: { reserveTokens: 32768 } };
+    if (virtualOverride) modelOverrides[`openai/${h.ctx.model.id}`] = { reserveTokens: 32768 };
+    h.settings = { compaction: { reserveTokens: 400000, modelOverrides } };
+    await checkAutoBoundary(h, 1000000, virtualOverride ? 822147 : 510000);
+  }
+});
+
+test("live settings take effect on the next check, including the settlement boundary", async t => {
+  const { SettingsManager } = await import("@earendil-works/pi-coding-agent");
+  const manager = SettingsManager.inMemory({ compaction: { reserveTokens: 200000 } });
+  const h = new Host(t);
+  h.loop.pi.getSettings = () => manager.getSettings();
+  await h.command("--wave-context auto task");
+  h.useTokens(510000, 1000000);
+  assert.equal(waveDraft(await h.turn(toolRequest(), { tools: 2 })), undefined);
+  manager.applyOverrides({ compaction: { reserveTokens: 400000 } });
+  assert.equal(manager.getCompactionSettings(h.ctx.model).reserveTokens, 400000);
+  await h.turn();
+  assert.ok(waveDraft(await h.settle()));
+});
+
+test("numeric context honors the reported percent, computes missing percent and skips unknown usage", async t => {
+  const h = new Host(t);
+  await h.command("--wave-context 75% task");
+  for (const usage of [undefined, { tokens: null, contextWindow: 100000, percent: 90 },
+    { tokens: 90000, contextWindow: 100000, percent: null }, { tokens: 80000, contextWindow: 0, percent: 100 },
+    { tokens: 80000, contextWindow: 100000, percent: 74.99 }]) {
+    h.usage = usage;
+    assert.equal(waveDraft(await h.turn(toolRequest(), { tools: 2 })), undefined);
+  }
+  h.usage = { tokens: 70000, contextWindow: 100000, percent: 75 };
+  assert.ok(waveDraft(await h.turn(toolRequest(), { tools: 2 })));
+  h.useTokens(75000);
+  Reflect.deleteProperty(h.usage!, "percent");
+  assert.ok(waveDraft(await h.turn(toolRequest(), { tools: 2 })));
+});
+
 test("wave draft preserves upstream entries and restores the full post-rotation snapshot alone", async t => {
   const h = new Host(t);
   await h.command("--max-turns 1 --waves 0 --tokens 20k --persistent work");
@@ -514,6 +656,7 @@ test("competing compaction defers rotation at both boundaries without dropping d
 test("manual wave works with auto-waves disabled and the wave cap stops mid-tool loops", async t => {
   const h = new Host(t);
   await h.command("--no-waves --max-turns 1 task");
+  h.useTokens(90000);
   await h.turn(toolRequest(), { tools: 2 });
   assert.equal(h.goal.currentWave, 1);
   await h.command("wave");
@@ -523,7 +666,7 @@ test("manual wave works with auto-waves disabled and the wave cap stops mid-tool
   assert.equal(manual?.entries?.[1].type, "compaction");
   assert.equal(h.goal.currentWave, 2);
   await h.command("--replace --waves 1 other");
-  h.percent = 90;
+  h.useTokens(90000);
   const capped = await h.turn(toolRequest(), { tools: 1 });
   assert.equal(capped?.continue, false);
   assert.equal(h.goal.budgetExceededReason, "max_waves");
@@ -570,6 +713,299 @@ test("automatic compaction injects the contract on the immediate overflow retry 
   h.fire("session_compact", { fromExtension: false });
   await h.command("clear");
   assert.equal(h.fire("context", { messages }), undefined);
+});
+
+const evidence = "verification ".repeat(200) + "unique-final-marker";
+const pointer = { tool: "bash", path: "logs/previous.log", savedBytes: 7000 };
+const checkpoint = { role: "compactionSummary", summary: "same", timestamp: 42, tokensBefore: 1000 };
+
+function setEvidence(h: Host) {
+  h.goal.lastVerifyStatus = "fail";
+  h.goal.lastVerifySummary = evidence;
+  h.goal.lastErrorTail = "original error";
+  h.goal.recentMaskedLogs = [{ ...pointer }];
+}
+
+function contractData(text: string) {
+  const line = text.split("\n").find(s => s.startsWith('{"objective":'));
+  assert.ok(line);
+  return JSON.parse(line);
+}
+
+function compactContract(h: Host) {
+  const { messages } = h.fire<{ messages: AgentMessage[] }>("context", { messages: [checkpoint] });
+  const contract = messages[1];
+  assert.equal(contract.role, "custom");
+  assert.equal(typeof contract.content, "string");
+  return String(contract.content);
+}
+
+function invocation(id: string) {
+  return { type: "message", id, message: toolRequest([id]) };
+}
+
+test("native compaction freezes full evidence and prepared activity once, even on the overflow retry", async t => {
+  t.mock.method(Date, "now", () => 1800000000000);
+  const h = new Host(t);
+  await h.command("--verify false --deliverable report --wall 1h --tokens 50k inspect <files>");
+  setEvidence(h);
+  const scan = t.mock.method(h.ctx.sessionManager, "getBranch");
+  const branchEntries = [invocation("prepared")];
+  assert.equal(h.fire("session_before_compact", { branchEntries, signal: new AbortController().signal }), undefined);
+  branchEntries.length = 0;
+  h.fire("session_compact", { fromExtension: false, reason: "overflow", willRetry: true });
+  const frozen = compactContract(h);
+  assert.equal(scan.mock.callCount(), 0);
+  assert.doesNotMatch(frozen, /<files>/);
+  assert.deepEqual(contractData(frozen), {
+    objective: "inspect <files>", checks: ["false"], deliverables: ["report"], tokensUsed: 0, tokenLimit: 50000,
+    activeSeconds: 0, wallLimitSeconds: 3600, wave: 1, maxWaves: 10, lastVerifySummary: evidence,
+    lastVerifyStatus: "fail", lastErrorTail: "original error", maskedLogs: [pointer],
+    recentTools: [{ tool: "probe", callId: "prepared", status: "unresolved" }],
+  });
+  h.goal.lastVerifySummary = "new verification";
+  h.goal.recentMaskedLogs![0].path = "logs/new.log";
+  h.goal.wallStartedAt -= 10000;
+  await h.turn();
+  assert.equal(compactContract(h), frozen);
+  h.fire("session_compact", { fromExtension: false });
+  assert.equal(scan.mock.callCount(), 1);
+  assert.equal(contractData(compactContract(h)).recentTools, undefined);
+});
+
+test("idle, paused and extension compactions never scan the branch or inject a contract", async t => {
+  const h = new Host(t);
+  const scan = t.mock.method(h.ctx.sessionManager, "getBranch");
+  const before = { signal: new AbortController().signal, branchEntries: new Proxy([], {
+    get: () => assert.fail("must not prepare idle activity"),
+  }) };
+  for (const action of ["idle", "active", "paused"]) {
+    if (action === "active") await h.command("--persistent task");
+    if (action === "paused") await h.command("pause");
+    if (action !== "active") h.fire("session_before_compact", before);
+    h.request();
+    h.fire("session_compact", { fromExtension: action === "active" });
+    assert.equal(scan.mock.callCount(), 0);
+    assert.equal(h.loop.wire.controls.activeWindow, false);
+    assert.equal(h.fire("context", { messages: [checkpoint] }), undefined);
+  }
+});
+
+test("failed, aborted, stale, switched and consumed preparations fall back between the two latest compactions", async t => {
+  for (const reason of ["session_compact_failed", "session_before_switch", "session_start", "session_tree",
+    "session_shutdown", "aborted", "different-session", "replaced", "extension"]) {
+    const h = new Host(t);
+    await h.command("work");
+    const signal = reason === "aborted" ? AbortSignal.abort() : new AbortController().signal;
+    h.fire("session_before_compact", { signal, branchEntries: [invocation("stale")] });
+    if (reason === "different-session") h.ctx.sessionManager.getSessionId = () => "new-session";
+    if (reason === "replaced") await h.command("--replace other");
+    if (reason === "extension") h.fire("session_compact", { fromExtension: true });
+    if (reason.startsWith("session_")) h.fire(reason, { reason: "resume" });
+    h.branch.push(invocation("old"), compaction, invocation("fresh"), compaction, upstream, invocation("post"));
+    h.fire("session_compact", { fromExtension: false });
+    assert.deepEqual(contractData(compactContract(h)).recentTools,
+      [{ tool: "probe", callId: "fresh", status: "unresolved" }], reason);
+  }
+});
+
+test("wave handoffs include full verification, log pointers and effective edits at both boundaries", async t => {
+  for (const toolBoundary of [true, false]) {
+    const h = new Host(t);
+    await h.command("--wave-turns 1 work");
+    setEvidence(h);
+    h.branch.push(invocation("omitted"), invocation("replaced"), invocation("surviving"),
+      { type: "context_edit", targetId: "replaced", replacement: null });
+    const entries: SessionBoundaryDraft[] = [
+      { type: "context_edit", targetId: "omitted", replacement: null },
+      { type: "context_edit", targetId: "replaced", replacement: { content: toolRequest(["effective"]).content } },
+    ];
+    const decision = toolBoundary ? await h.turn(toolRequest(), { tools: 2, entries }) : await settleWave(h, entries);
+    assert.deepEqual(decision?.entries?.slice(0, 2), entries);
+    const draft = waveDraft(decision);
+    assert.ok(draft);
+    assert.ok(draft.summary.includes(evidence));
+    assert.match(draft.summary, /original error/);
+    const data = contractData(draft.summary);
+    assert.deepEqual(data.maskedLogs, [pointer]);
+    assert.deepEqual(data.recentTools, ["effective", "surviving"].map(callId => ({ tool: "probe", callId, status: "unresolved" })));
+    assert.deepEqual(restoreFromBranch({ getBranch: () => [draft] })?.goal?.recentMaskedLogs, [pointer]);
+    assert.deepEqual(h.goal.recentMaskedLogs, [pointer]);
+  }
+});
+
+async function settleWave(h: Host, entries: SessionBoundaryDraft[]) {
+  await h.turn();
+  return h.settle(entries);
+}
+
+const GUARD = "darkfactory-compaction-guard";
+const CONTRACT = "pi-persistent-contract";
+
+// The companion's context hook counts projected contributions up to its own
+// checkpoint (not the goal's insertion point). No host extension is loaded.
+function guardContext({ messages }: ContextEvent, ctx: ExtensionContext) {
+  if (!messages.some(m => m.role === "compactionSummary")) return;
+  const { entries } = ctx.sessionManager.buildSessionProjection();
+  const compaction = entries[0]?.sourceEntry;
+  if (compaction?.type !== "compaction") return;
+  let position = 0;
+  for (const { sourceEntry, messages: contribution } of entries) {
+    if (sourceEntry.type === "custom" && sourceEntry.customType === GUARD &&
+        (sourceEntry.data as { compactionId: string }).compactionId === compaction.id) {
+      const result = messages.filter(m => m.role !== "custom" || m.customType !== GUARD);
+      while (result[position]?.role === "toolResult") position++;
+      result.splice(position, 0, {
+        role: "custom", customType: GUARD, display: false, timestamp: Date.parse(sourceEntry.timestamp),
+        content: "[COMPACTION BOUNDARY] The retained messages above predate compaction. Re-read active files.",
+        details: sourceEntry.data,
+      });
+      return { messages: result };
+    }
+    position += contribution.filter(m => m.role !== "system").length;
+  }
+  return undefined;
+}
+
+test("minimal projections still skip tool results and a preceding guard without duplicating the contract", async t => {
+  const h = new Host(t);
+  await h.command("work");
+  h.fire("session_compact", { fromExtension: false });
+  const messages = [checkpoint, { role: "toolResult" }, { role: "custom", customType: GUARD }, assistant()];
+  const projected = h.fire<ContextEvent>("context", { messages });
+  assert.deepEqual(projected.messages.map(m => m.role === "custom" ? m.customType : m.role),
+    ["compactionSummary", "toolResult", GUARD, CONTRACT, "assistant"]);
+  assert.equal(h.fire("context", projected), undefined);
+});
+
+const codex: Model<"openai-codex-responses"> = {
+  ...model, api: "openai-codex-responses", provider: "openai-codex",
+  compat: { supportsMidConvoEffort: true, supportsMidConvoSystemMessages: true },
+};
+type WireBody = NonNullable<ReturnType<GoalLoop["wire"]["prepare"]>>;
+interface Cached { lastRequestBody: WireBody; lastResponseItems: unknown[] }
+
+async function codexWire() {
+  const ai = import.meta.resolve("@earendil-works/pi-ai");
+  const shared = await import(new URL("./api/openai-responses-shared.js", ai).href);
+  const code = readFileSync(new URL("./api/openai-codex-responses.js", ai), "utf8");
+  // Use Pi's private request builder and comparator verbatim, without opening a transport.
+  function section(first: string, next: string) {
+    const start = code.indexOf(`function ${first}(`);
+    const end = code.indexOf(`function ${next}(`, start);
+    assert.ok(start > 0 && end > start, `Pi helper ${first} is required`);
+    return code.slice(start, end);
+  }
+  const providers = new Set(["openai", "openai-codex", "opencode"]);
+  const helpers = runInNewContext(section("resolveReasoningEffort", "getServiceTierCostMultiplier") +
+    section("requestBodyWithoutInput", "buildCachedWebSocketRequestBody") +
+    "\n({ buildRequestBody, requestBodyWithoutInput, getCachedWebSocketInputDelta })", {
+      CODEX_TOOL_CALL_PROVIDERS: providers, prepareResponsesPrompt: shared.prepareResponsesPrompt,
+    }, { timeout: 1500 }) as {
+      buildRequestBody(...args: unknown[]): WireBody;
+      requestBodyWithoutInput(body: WireBody): unknown;
+      getCachedWebSocketInputDelta(body: WireBody, previous: Cached): unknown[] | undefined;
+    };
+  return {
+    payload(messages: AgentMessage[]) {
+      return helpers.buildRequestBody(codex, { messages }, { reasoningEffort: "low" }, "session", new Map(), "low");
+    },
+    response(message: AssistantMessage): unknown[] {
+      return shared.convertResponsesMessages(codex, { messages: [message] }, providers);
+    },
+    assertDelta(body: WireBody, previous: Cached) {
+      const { lastRequestBody, lastResponseItems } = previous;
+      const baseline = [...lastRequestBody.input, ...lastResponseItems];
+      const nonInput = (b: WireBody) => JSON.stringify(helpers.requestBodyWithoutInput(b));
+      const nonInputEq = nonInput(body) === nonInput(lastRequestBody);
+      const prefixEq = JSON.stringify(body.input.slice(0, baseline.length)) === JSON.stringify(baseline);
+      assert.deepEqual({ nonInputEq, prefixEq }, { nonInputEq: true, prefixEq: true });
+      assert.ok(body.input.length > baseline.length);
+      assert.deepEqual(helpers.getCachedWebSocketInputDelta(body, previous), body.input.slice(baseline.length));
+    },
+  };
+}
+
+async function compactWithGuard(h: Host, guardFirst: boolean) {
+  const { SessionManager, ExtensionRunner, createExtensionRuntime } = await import("@earendil-works/pi-coding-agent");
+  const manager = SessionManager.inMemory(h.cwd);
+  h.ctx.sessionManager = manager;
+  h.ctx.model = codex;
+  h.loop.pi.appendEntry = (kind, data) => { manager.appendCustomEntry(kind, data); };
+  await h.command("--persistent inspect files");
+  setEvidence(h);
+  manager.appendMessage({ role: "system", content: "System instructions", timestamp: 1 });
+  const oldId = manager.appendCompaction("same", null, 100);
+  const kept = manager.appendMessage({ role: "user", content: "retained", timestamp: 2 });
+  manager.appendCustomEntry(GUARD, { compactionId: oldId, skills: [], documents: [] });
+  const omitted = manager.appendMessage(assistant("omitted"));
+  manager.appendContextEdit(omitted, null);
+  const callId = "call_read|fc_read";
+  manager.appendMessage({ ...toolRequest([callId]), api: codex.api, provider: codex.provider, providerThinkingLevel: "low" });
+  manager.appendMessage({ role: "toolResult", toolName: "probe", toolCallId: callId, isError: false,
+    timestamp: 3, content: [{ type: "text", text: "retained tool result" }] });
+  manager.appendMessage({ ...assistant("retained answer"), api: codex.api, provider: codex.provider });
+  h.fire("session_before_compact", { branchEntries: manager.getBranch(), signal: new AbortController().signal });
+  const id = manager.appendCompaction("same", kept, 100000);
+  const compactionEntry = manager.getEntry(id);
+  assert.equal(compactionEntry?.type, "compaction");
+  const appendGuard = () => {
+    const compactionId = manager.buildSessionProjection().entries[0].sourceEntry.id;
+    manager.appendCustomEntry(GUARD, { compactionId, skills: [], documents: [] });
+  };
+  const guard = { path: "compaction-guard", handlers: new Map<string, unknown[]>([
+    ["context", [guardContext]], ["session_compact", [appendGuard]],
+  ]) };
+  const persistent = { path: "pi-persistent", handlers: new Map([...h.handlers].map(([name, fn]) => [name, [fn]])) };
+  const ordered = guardFirst ? [guard, persistent] : [persistent, guard];
+  const runner = new ExtensionRunner(ordered as ConstructorParameters<typeof ExtensionRunner>[0],
+    createExtensionRuntime(), h.cwd, manager, h.ctx.modelRegistry);
+  runner.onError(error => assert.fail(error.error));
+  await runner.emit({ type: "session_compact", compactionEntry, fromExtension: false, reason: "overflow", willRetry: true });
+  return { manager, runner };
+}
+
+test("both guard orders give one post-retained contract and exact Pi WS prefixes on overflow retry and turns 2–3", async t => {
+  const { convertToLlm } = await import("@earendil-works/pi-coding-agent");
+  const wire = await codexWire();
+  t.mock.method(Date, "now", () => 1800000000000);
+  const byOrder: string[][] = [];
+  for (const guardFirst of [true, false]) {
+    const h = new Host(t);
+    const { manager, runner } = await compactWithGuard(h, guardFirst);
+    const serialized: string[] = [];
+    let previous: Cached | undefined;
+    for (let i = 1; i <= 3; i++) {
+      // The immediate overflow retry has no new user message to anchor a contract to.
+      if (i > 1) manager.appendMessage({ role: "user", content: `post ${i}`, timestamp: 100 + i });
+      const projected = manager.buildSessionProjection().messages;
+      const messages = await runner.emitContext(projected);
+      const roles = messages.map(m => m.role === "custom" ? m.customType : m.role);
+      assert.deepEqual(roles.slice(0, 8), ["system", "compactionSummary", "user", "assistant", "toolResult", "assistant",
+        GUARD, CONTRACT]);
+      assert.deepEqual(roles.slice(8), Array(i - 1).fill(["assistant", "user"]).flat());
+      assert.equal(roles.filter(r => r === CONTRACT).length, 1);
+      assert.equal(roles.filter(r => r === GUARD).length, 1);
+      assert.deepEqual(await runner.emitContext(messages), messages);
+      const payload = wire.payload(convertToLlm(messages));
+      const body = h.fire<WireBody>("before_provider_request", { payload });
+      assert.ok(body);
+      const json = JSON.stringify(body);
+      assert.match(json, /retained answer.*COMPACTION BOUNDARY.*goal_contract.*unique-final-marker/);
+      assert.match(json, /persistent_mode/);
+      serialized.push(json);
+      if (previous) wire.assertDelta(body, previous);
+      const reply: AssistantMessage = { ...assistant(), api: codex.api, provider: codex.provider, providerThinkingLevel: "low",
+        content: [{ type: "text", text: "progress", textSignature: `msg_${i}` }] };
+      manager.appendMessage(reply);
+      previous = { lastRequestBody: body, lastResponseItems: wire.response(reply) };
+      assert.equal(previous.lastResponseItems.length, 1);
+      h.goal.wallStartedAt -= 5000;
+      h.goal.lastVerifySummary = `different evidence ${i}`;
+    }
+    byOrder.push(serialized);
+  }
+  assert.deepEqual(byOrder[0], byOrder[1]);
 });
 
 test("reload pauses, branch navigation restores only the selected branch, and new resets state", async t => {

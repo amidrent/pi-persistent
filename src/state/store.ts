@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { CustomEntryDraft } from "@earendil-works/pi-coding-agent";
 import {
   isRecord, STATE_TYPE, WAVE_SOURCE,
-  type GoalRequest, type GoalState, type GoalStatus, type Limits, type Origin,
+  type GoalRequest, type GoalState, type GoalStatus, type Limits, type MaskedLogRef, type Origin,
   type PersistedSnapshot, type PersistentState,
 } from "../types.ts";
 import { validDeliverablePath, validDuration } from "./parse.ts";
@@ -21,7 +21,7 @@ function newGoal(request: GoalRequest, generation: number, now: number): GoalSta
   return {
     verifyCmds: [], deliverables: [], verifyTimeoutSec: 120,
     tokenBudget: null, wallBudgetSec: null,
-    wavesDisabled: false, maxTurnsPerWave: 15, waveContextPct: 75, maxWaves: 10,
+    wavesDisabled: false, maxTurnsPerWave: 0, waveContextPct: "auto", maxWaves: 10,
     maxNoProgress: 3, maskBytes: 6144, maxQuotaWaits: 3, quotaBackoffSec: 60,
     ...structuredClone(request.config),
     id: randomUUID(), generation, objective: request.objective, status: "active",
@@ -29,7 +29,7 @@ function newGoal(request: GoalRequest, generation: number, now: number): GoalSta
     wallStartedAt: now, wallPausedAccumMs: 0, timeUsedSeconds: 0, tokensUsed: 0,
     currentWave: 1, turnsInWave: 0, totalTurns: 0,
     continuationsInWave: 0, totalContinuations: 0,
-    maskedToolOutputs: 0, maskedBytesSaved: 0, quotaWaits: 0, nextRetryAt: null,
+    maskedToolOutputs: 0, maskedBytesSaved: 0, recentMaskedLogs: [], quotaWaits: 0, nextRetryAt: null,
     noProgressStreak: 0, falseDoneIntercepts: 0,
     lastWorkspaceFp: null, lastWorkspaceFpComplete: false,
     lastErrorHash: null, lastErrorTail: null, lastVerifyStatus: null,
@@ -53,6 +53,28 @@ const nullableText = optional(v => typeof v === "string");
 const nullableCount = optional(count);
 const nullableDate = optional(v => count(v) && Number(v) <= 8.64e15);
 
+export const MAX_MASKED_LOGS = 5;
+export const MAX_MASKED_TOOL_CHARS = 64;
+const MAX_MASKED_PATH_CHARS = 512;
+
+function printable(value: unknown, limit: number): boolean {
+  return typeof value === "string" && value.length > 0 && value.length <= limit && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+export function isValidMaskedLogRef(entry: unknown): entry is MaskedLogRef {
+  return isRecord(entry) && Reflect.ownKeys(entry).length === 3 &&
+    Object.hasOwn(entry, "tool") && Object.hasOwn(entry, "path") && Object.hasOwn(entry, "savedBytes") &&
+    printable(entry.tool, MAX_MASKED_TOOL_CHARS) && printable(entry.path, MAX_MASKED_PATH_CHARS) && count(entry.savedBytes);
+}
+
+function projectMaskedLogRef({ tool, path, savedBytes }: MaskedLogRef): MaskedLogRef {
+  return { tool, path, savedBytes };
+}
+
+export function normalizeMaskedLogRef(entry: unknown): MaskedLogRef | undefined {
+  return isValidMaskedLogRef(entry) ? projectMaskedLogRef(entry) : undefined;
+}
+
 const persistentFields: Record<keyof PersistentState, Check> = {
   enabled: flag, origin: oneOf(null, "manual", "goal", "cli"),
   deadlineSec: validDuration, activatedAt: nullableDate, deadlineAt: nullableDate,
@@ -65,14 +87,15 @@ const goalFields: Record<keyof GoalState, Check> = {
   verifyCmds: v => Array.isArray(v) && v.every(text),
   deliverables: v => Array.isArray(v) && v.every(p => typeof p === "string" && validDeliverablePath(p)),
   verifyTimeoutSec: validDuration, tokenBudget: optional(positive), wallBudgetSec: optional(validDuration),
-  wavesDisabled: flag, maxTurnsPerWave: positive, maxWaves: count,
-  waveContextPct: v => positive(v) && Number(v) <= 100, maxNoProgress: positive,
+  wavesDisabled: flag, maxTurnsPerWave: count, maxWaves: count,
+  waveContextPct: v => v === "auto" || (positive(v) && Number(v) <= 100), maxNoProgress: positive,
   maskBytes: count, maxQuotaWaits: count, quotaBackoffSec: validDuration,
   createdAt: count, updatedAt: count, completedAt: nullableCount, wallStartedAt: count,
   wallPausedAccumMs: count, timeUsedSeconds: count, tokensUsed: count,
   currentWave: positive, turnsInWave: count, totalTurns: count,
   continuationsInWave: count, totalContinuations: count,
   maskedToolOutputs: count, maskedBytesSaved: count, quotaWaits: count, nextRetryAt: nullableDate,
+  recentMaskedLogs: v => v === undefined || (Array.isArray(v) && v.length <= MAX_MASKED_LOGS && v.every(isValidMaskedLogRef)),
   noProgressStreak: count, falseDoneIntercepts: count,
   lastWorkspaceFp: nullableText, lastWorkspaceFpComplete: flag, lastErrorHash: nullableText,
   lastErrorTail: nullableText, lastVerifyStatus: oneOf(null, "pass", "fail"),
@@ -115,7 +138,10 @@ export function restoreFromBranch(manager: Branch): PersistedSnapshot | undefine
   const entries = manager.getBranch();
   for (let i = entries.length - 1; i >= 0; i--) {
     const data = candidate(entries[i]);
-    if (validSnapshot(data)) return structuredClone(data);
+    if (!validSnapshot(data)) continue;
+    const saved = structuredClone(data);
+    if (saved.goal) saved.goal.recentMaskedLogs = (saved.goal.recentMaskedLogs ?? []).map(projectMaskedLogRef);
+    return saved;
   }
   return undefined;
 }

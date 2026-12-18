@@ -6,7 +6,7 @@ import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GoalLoop } from "../src/harness/loop.ts";
 import { parseDuration, parseGoal, parsePersist, parseTokens, validDeliverablePath } from "../src/state/parse.ts";
-import { SessionState } from "../src/state/store.ts";
+import { restoreFromBranch, SessionState } from "../src/state/store.ts";
 import { checkDeliverables, insideWorkspace } from "../src/verify/deliverables.ts";
 import { errorHash, normalizeErrorTail } from "../src/verify/normalize.ts";
 
@@ -39,6 +39,28 @@ test("seed 0x5EED1234 — round-trip budgets, quoted arguments and parser totali
     const noise = Array.from({ length: next(128) }, () => alphabet[next(alphabet.length)]).join("");
     assert.ok(parseGoal(noise).kind);
     assert.ok(parsePersist(noise).kind);
+  }
+});
+
+test("seed 0x5EED1234 — wave triggers and bounded log pointers round-trip through version 1 snapshots", () => {
+  const next = random();
+  const state = new SessionState();
+  for (let i = 0; i < 400; i++) {
+    const turns = next(20);
+    const context = next(2) ? next(100) + 1 : "auto";
+    const flag = next(2) ? "max-turns" : "wave-turns";
+    const parsed = parseGoal(`--${flag} ${turns} --wave-context ${context} task`);
+    assert.equal(parsed.kind, "create");
+    const goal = state.create(parsed.request);
+    assert.equal(goal.maxTurnsPerWave, turns);
+    assert.equal(goal.waveContextPct, context);
+    goal.recentMaskedLogs = Array.from({ length: next(6) }, (_, j) => ({
+      tool: "t".repeat(next(64) + 1), path: j + "x".repeat(next(512)), savedBytes: next(100000),
+    }));
+    const read = () => restoreFromBranch({ getBranch: () => [JSON.parse(JSON.stringify(state.draft()))] });
+    assert.deepEqual(read(), state.data);
+    goal.recentMaskedLogs.push({ tool: "tool", path: "x".repeat(513 + next(32)), savedBytes: 0 });
+    assert.equal(read(), undefined);
   }
 });
 

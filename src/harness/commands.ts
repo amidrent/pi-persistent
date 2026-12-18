@@ -169,7 +169,8 @@ export function registerCommands(loop: LoopHost): void {
   pi.registerCommand("goal", {
     description: "Start, inspect, pause, resume, rotate or clear a verifiable goal",
     getArgumentCompletions: completions(["status", "statusbar", "statusbar on", "statusbar off", "statusbar toggle",
-      "pause", "resume", "clear", "wave", "--persistent ", "--verify ", "--deliverable ", "--replace "]),
+      "pause", "resume", "clear", "wave", "--persistent ", "--verify ", "--deliverable ", "--replace ",
+      "--wave-turns ", "--wave-context "]),
     handler: (args, ctx) => goalCommand(loop, args, ctx),
   });
   pi.on("model_select", (event, ctx) => {

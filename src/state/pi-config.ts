@@ -1,0 +1,126 @@
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { getPackageDir } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { Compile } from "typebox/compile";
+import { isRecord } from "../types.ts";
+
+export type ModelLimits = Pick<Model<Api>, "contextWindow" | "maxTokens" | "input">;
+const DEFAULT_ASTRA_LIMITS: ModelLimits = { contextWindow: 272000, maxTokens: 128000, input: ["text", "image"] };
+const CUSTOM_MODEL_DEFAULTS: ModelLimits = { contextWindow: 128000, maxTokens: 16384, input: ["text"] };
+const DEFAULT_COMPACTION_RESERVE_TOKENS = 16384;
+const MAX_CONFIG_BYTES = 1 << 20;
+
+// Pi 1.10 utils/json.js: match strings first so URLs, escapes and quoted commas survive.
+export function stripJsonComments(input: string): string {
+  return input.replace(/"(?:\\.|[^"\\])*"|\/\/[^\n]*/g, m => m[0] === '"' ? m : "")
+    .replace(/"(?:\\.|[^"\\])*"|,(\s*[}\]])/g, (m, tail) => tail ?? (m[0] === '"' ? m : ""));
+}
+
+function configDir(dir = process.env.PI_CODING_AGENT_DIR || "~/.pi/agent"): string {
+  if (dir === "~" || /^~[/\\]/.test(dir)) return join(homedir(), dir.slice(2));
+  return dir.startsWith("file://") ? fileURLToPath(dir) : dir;
+}
+
+// Bound the actual read as well as the stat: a growing file cannot bypass the cap.
+function readConfigText(file: string): string | undefined {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_CONFIG_BYTES) return;
+    const bytes = Buffer.alloc(stat.size + 1);
+    if (readSync(fd, bytes) !== stat.size) return;
+    return bytes.toString("utf8", 0, stat.size).replace(/^\uFEFF/, "");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+interface ProviderConfig {
+  models?: (Partial<ModelLimits> & { id: string })[];
+  modelOverrides?: Record<string, Partial<ModelLimits>>;
+}
+interface ModelsConfig { providers: Record<string, ProviderConfig> }
+
+// Pi publishes its full ModelsConfigSchema, including the nested pi-ai schemas.
+// Compile only that trusted asset, never a profile-supplied $schema location.
+function compileModelsSchema() {
+  const schema = readConfigText(join(getPackageDir(), "schemas", "models.schema.json"));
+  if (!schema) return undefined;
+  return Compile(Type.Unsafe<ModelsConfig>(JSON.parse(schema)));
+}
+
+let modelsValidator: ReturnType<typeof compileModelsSchema>;
+
+function readModels(agentDir?: string): ModelsConfig | undefined {
+  const json = readConfigText(join(configDir(agentDir), "models.json"));
+  if (!json) return undefined;
+  const parsed: unknown = JSON.parse(stripJsonComments(json));
+  modelsValidator ??= compileModelsSchema();
+  return modelsValidator?.Check(parsed) ? parsed : undefined;
+}
+
+function positive(n: unknown): n is number {
+  return typeof n === "number" && Number.isFinite(n) && n > 0;
+}
+
+function validInput(input: unknown): input is ModelLimits["input"] {
+  return Array.isArray(input) && input.every(item => item === "text" || item === "image");
+}
+
+export function validModelLimits(model: ModelLimits): boolean {
+  return positive(model.contextWindow) && positive(model.maxTokens) && validInput(model.input);
+}
+
+function overlay(base: ModelLimits, fields: Partial<ModelLimits> = {}): ModelLimits {
+  return {
+    contextWindow: fields.contextWindow ?? base.contextWindow,
+    maxTokens: fields.maxTokens ?? base.maxTokens,
+    input: [...(fields.input ?? base.input)],
+  };
+}
+
+function composeLimits(config: ProviderConfig | undefined, modelId: string): ModelLimits {
+  let limits = DEFAULT_ASTRA_LIMITS;
+  for (const entry of config?.models ?? []) {
+    // Each matching definition replaces the whole chat model, not just specified fields.
+    if (entry.id === modelId) limits = overlay(CUSTOM_MODEL_DEFAULTS, entry);
+  }
+  return overlay(limits, config?.modelOverrides?.[modelId]);
+}
+
+export function resolveVirtualModelLimits(provider: string, modelId: string, options?: { agentDir?: string }): ModelLimits {
+  try {
+    const models = readModels(options?.agentDir);
+    return composeLimits(models?.providers[provider], modelId);
+  } catch {
+    // Missing, unreadable or malformed profile/schema. Never log file contents.
+    return overlay(DEFAULT_ASTRA_LIMITS);
+  }
+}
+
+interface CompactionSettings { enabled: boolean; reserveTokens: number }
+
+function reserve(entry: unknown): number | undefined {
+  const n = isRecord(entry) && entry.reserveTokens;
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+export function resolveCompactionSettings(settings: unknown, model?: Pick<Model<Api>, "provider" | "id">): CompactionSettings {
+  const config = isRecord(settings) && isRecord(settings.compaction) ? settings.compaction : {};
+  // Pi selects the virtual model's own key, not the physical transport model.
+  const override = model && isRecord(config.modelOverrides) && config.modelOverrides[`${model.provider}/${model.id}`];
+  return {
+    enabled: typeof config.enabled === "boolean" ? config.enabled : true,
+    reserveTokens: reserve(override) ?? reserve(config) ?? DEFAULT_COMPACTION_RESERVE_TOKENS,
+  };
+}
+
+export function resolveAutoWaveThresholdTokens(contextWindow: number, compaction: CompactionSettings): number {
+  const compactAt = contextWindow - compaction.reserveTokens;
+  const threshold = compaction.enabled && compactAt > 0 ? compactAt * 0.85 : contextWindow * 0.75;
+  return Math.max(1, Math.floor(threshold));
+}

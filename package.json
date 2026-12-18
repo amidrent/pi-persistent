@@ -1,6 +1,6 @@
 {
   "name": "pi-persistent",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Persistent reasoning and verifiable, resumable goals for Pi",
   "author": "amidrent",
   "homepage": "https://github.com/amidrent/pi-persistent#readme",
@@ -22,8 +22,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "tsc && node --test dist-test/test/*.test.js",
-    "check": "pi --no-extensions -e ./extensions/pi-persistent/index.ts --list-models __pi_persistent_load_check__",
+    "test": "tsc && profile=$(mktemp -d) && trap 'rm -rf -- \"$profile\"' EXIT && env -i PATH=\"$PATH\" HOME=\"$profile\" PI_CODING_AGENT_DIR=\"$profile\" PI_OFFLINE=1 node --test dist-test/test/*.test.js",
+    "check": "profile=$(mktemp -d) && trap 'rm -rf -- \"$profile\"' EXIT && env -i PATH=\"$PATH\" HOME=\"$profile\" PI_CODING_AGENT_DIR=\"$profile\" OPENAI_API_KEY=local-only pi --offline --no-extensions -e ./extensions/pi-persistent/index.ts --list-models __pi_persistent_load_check__",
     "test:mutants": "node scripts/verify-mutants.mjs"
   },
   "dependencies": {},

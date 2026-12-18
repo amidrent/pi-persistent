@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import test from "node:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { after } from "node:test";
 import { runInNewContext } from "node:vm";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
 import { WireAdapter, isUnsupportedDisabledEffort400 } from "../src/model-layer/wire.ts";
-import { registerVirtualModels, resolvePhysicalModel } from "../src/model-layer/virtual-models.ts";
+import { registerVirtualModels, resolvePhysicalModel, syncVirtualModelsFromRegistry } from "../src/model-layer/virtual-models.ts";
 import { SessionState } from "../src/state/store.ts";
 import { isRecord } from "../src/types.ts";
+
+const agentDir = mkdtempSync(path.join(os.tmpdir(), "wire-agent-"));
+process.env.PI_CODING_AGENT_DIR = agentDir;
+after(() => rmSync(agentDir, { recursive: true, force: true }));
 
 const ai = import.meta.resolve("@earendil-works/pi-ai");
 const shared = await import(new URL("./api/openai-responses-shared.js", ai).href);
@@ -323,12 +329,81 @@ test("registered virtual routes forward the selected level to the same provider 
   for (const model of [openai, codex]) {
     const alias = registered.get(model.provider)!;
     assert.equal(alias.id, model.id + "-persistent");
+    assert.deepEqual([alias.contextWindow, alias.maxTokens, alias.input], [272000, 128000, ["text", "image"]]);
     const virtual = { ...model, api: "pi-virtual", id: alias.id };
     const request = { model: virtual, thinkingLevel: "off" as const, reason: "user" as const, messages: [] };
     const selected = await alias.route(request, ctx(virtual, false, model) as ExtensionContext);
     assert.deepEqual(selected, { model, thinkingLevel: "off" });
     await assert.rejects(async () => alias.route(request, ctx(virtual) as ExtensionContext), /Missing physical model/);
   }
+});
+
+test("initial registration honors per-provider overrides, JSONC and partial model replacements before session_start", t => {
+  const dir = mkdtempSync(path.join(agentDir, "profile-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "models.json");
+  function registered(json: string) {
+    writeFileSync(file, json);
+    const limits: unknown[] = [];
+    registerVirtualModels({
+      registerVirtualModel({ provider, contextWindow, maxTokens, input }) {
+        limits.push([provider, contextWindow, maxTokens, input]);
+      },
+    }, { agentDir: dir });
+    return limits;
+  }
+  for (const extra of ["", '"type": "text",']) {
+    assert.deepEqual(registered(`{ "providers": {
+      "openai": {"modelOverrides": {"${openai.id}": {"contextWindow": 1000000,}}}, // stock output
+      "openai-codex": {"models": [{"id": "${codex.id}", ${extra} "contextWindow": 1000000,},]},
+    } }`), [
+      ["openai", 1000000, 128000, ["text", "image"]], ["openai-codex", 1000000, 16384, ["text"]],
+    ]);
+  }
+  assert.deepEqual(registered("bad JSONC"), [...providers].map(provider => [provider, 272000, 128000, ["text", "image"]]));
+});
+
+test("registry sync is per instance and only re-registers changed, valid physical limits", () => {
+  const seen: ExtensionVirtualModel[] = [];
+  const pi = {
+    registerVirtualModel(definition: ExtensionVirtualModel) { seen.push(definition); },
+    setModel() { assert.fail("sync must never switch the selected model"); },
+  };
+  const live = new Map<string, Model<Api>>();
+  const sync = () => syncVirtualModelsFromRegistry(pi, {
+    find(provider, id) {
+      assert.equal(id, openai.id);
+      return live.get(provider);
+    },
+  });
+  registerVirtualModels(pi);
+  sync();
+  const stock = { ...openai, contextWindow: 272000, maxTokens: 128000, input: ["text", "image"] as Model<Api>["input"] };
+  live.set(openai.provider, stock);
+  for (const bad of [{ ...codex, api: "pi-virtual" }, { ...codex, maxTokens: 0 }, { ...codex, contextWindow: -1 },
+    { ...codex, id: "other" }, { ...codex, input: ["invalid"] } as unknown as Model<Api>, openai]) {
+    live.set(codex.provider, bad);
+    sync();
+    assert.equal(seen.length, 2);
+  }
+  live.set(codex.provider, codex);
+  sync();
+  sync();
+  assert.equal(seen.length, 3);
+  assert.equal(seen[2].provider, codex.provider);
+  assert.deepEqual([seen[2].contextWindow, seen[2].maxTokens, seen[2].input], [100000, 4000, ["text"]]);
+  live.set(openai.provider, { ...stock, name: "new name" });
+  sync();
+  assert.equal(seen.length, 3);
+  for (const change of [{ input: ["text"] as Model<Api>["input"] }, { maxTokens: 50000 }, { contextWindow: 1000000 }]) {
+    Object.assign(stock, change);
+    live.set(openai.provider, stock);
+    sync();
+    sync();
+  }
+  assert.deepEqual(seen.slice(3).map(m => m.provider), ["openai", "openai", "openai"]);
+  registerVirtualModels({ ...pi });
+  assert.equal(seen.length, 8);
 });
 
 test("owned virtual models resolve and authenticate only their same-provider physical models", () => {
