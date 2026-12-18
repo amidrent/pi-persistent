@@ -1,6 +1,6 @@
 {
   "name": "pi-persistent",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Persistent reasoning and verifiable, resumable goals for Pi",
   "author": "amidrent",
   "homepage": "https://github.com/amidrent/pi-persistent#readme",

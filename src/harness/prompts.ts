@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { CustomMessageEntryDraft } from "@earendil-works/pi-coding-agent";
-import { EVENT_TYPE, type GoalEventKind, type GoalState, type ToolActivityEntry } from "../types.ts";
+import { EVENT_TYPE, type GoalConfig, type GoalEventKind, type GoalState, type ToolActivityEntry } from "../types.ts";
 import { activeWallSec, MAX_MASKED_LOGS, normalizeMaskedLogRef } from "../state/store.ts";
 import { escapePromptJson as asData } from "./invariants.ts";
 
-export function mechanical(goal: GoalState): boolean {
-  return !!(goal.verifyCmds.length || goal.deliverables.length);
+export function mechanical(config: Pick<Partial<GoalConfig>, "verifyCmds" | "deliverables">): boolean {
+  return !!(config.verifyCmds?.length || config.deliverables?.length);
 }
 
 interface ContractExtras { recentTools?: readonly ToolActivityEntry[]; includeVerify?: boolean }
@@ -74,7 +74,8 @@ export function goalMessage(kind: GoalEventKind, goal: GoalState): CustomMessage
     type: "custom_message", customType: EVENT_TYPE, display: true,
     content: eventText(kind, goal),
     details: {
-      kind, objective: goal.objective, wave: goal.currentWave, turns: goal.totalTurns,
+      kind, goalId: goal.id, generation: goal.generation,
+      objective: goal.objective, wave: goal.currentWave, turns: goal.totalTurns,
       tokens: goal.tokensUsed, verify: goal.lastVerifySummary, blocker: goal.blocker,
     },
   };

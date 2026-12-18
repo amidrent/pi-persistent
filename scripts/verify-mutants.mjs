@@ -6,6 +6,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const afterCheck = `    const afterCheck = hardLimit(goal);
+    if (afterCheck) return this.limit(at, afterCheck);`;
+const complete = `    if (result === "complete") {
+      this.state.transition("complete");
+      return this.finish(at, "complete");
+    }`;
 const mutants = [
   {
     id: "M1", file: "src/harness/tools.ts", test: "loop", name: "update_goal rejects false completion",
@@ -44,6 +50,21 @@ const mutants = [
     from: "const compactAt = contextWindow - compaction.reserveTokens;",
     to: "const compactAt = contextWindow;",
   },
+  {
+    id: "M8", file: "src/masking/mask.ts", test: "masking", name: "top-level shells mask text but preserve structured content",
+    from: "return event.structuredContent === undefined ? { content } : { content, structuredContent: event.structuredContent };",
+    to: "return { content };",
+  },
+  {
+    id: "M9", file: "src/harness/loop.ts", test: "loop", name: "wall expiry between a complete audit and afterAudit",
+    from: `${afterCheck}\n${complete}`,
+    to: `${complete}\n${afterCheck}`,
+  },
+  {
+    id: "M10", file: "src/harness/loop.ts", test: "loop", name: "unchanged passing checks never auto-complete",
+    from: "result.passed && !hasProvenWorkspaceChange(goal, result)",
+    to: "result.passed && !hasProvenWorkspaceChange(goal, result) && Boolean(0)",
+  },
 ];
 
 function copyRepository(dir) {
@@ -73,6 +94,7 @@ function baseline(dir) {
   assert.ok(Number(count) > 0, result.log);
   assert.match(result.log, /^# fail 0$/m);
   assert.match(result.log, /^# skipped 0$/m);
+  assert.match(result.log, /^# cancelled 0$/m);
   assert.match(result.log, new RegExp(`^# pass ${count}$`, "m"));
   console.log(`Baseline: npm test exit 0, ${count}/${count} passed`);
   for (const mutant of mutants) assert.ok(result.log.includes(mutant.name), `Missing test for ${mutant.id}`);
@@ -98,6 +120,8 @@ function verify(dir, mutant) {
     assert.ok(result.log.includes(`not ok 1 - ${name}`), result.log);
     assert.match(result.log, /ERR_ASSERTION/, result.log);
     assert.match(result.log, /^# fail 1$/m, result.log);
+    assert.match(result.log, /^# skipped 0$/m, result.log);
+    assert.match(result.log, /^# cancelled 0$/m, result.log);
     console.log(`${id} KILLED: test/${test}.test.ts exit 1 (assertion failed: ${name})`);
   } finally {
     writeFileSync(target, source);

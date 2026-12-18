@@ -42,6 +42,52 @@ test("idle, paused, small and explicitly unmasked outputs do no I/O", t => {
   assert.deepEqual(goal.recentMaskedLogs, []);
 });
 
+test("nested, read and non-shell structured results bypass masking before any log access", t => {
+  const { tmp, ctx } = fixture(t);
+  const goal = new SessionState().create({ objective: "work", config: { maskBytes: 512 } });
+  const before = structuredClone(goal);
+  const content = [{ type: "text" as const, text: "x".repeat(9000) }];
+  const access = t.mock.method(ctx.sessionManager, "getSessionId");
+  for (const fields of [
+    { toolName: "read" }, { toolName: "bash", parentToolCallId: "parent" },
+    { toolName: "grep", parentToolCallId: "" },
+    ...[{ ok: true }, null, false, 0].map(structuredContent => ({ toolName: "custom", structuredContent })),
+  ]) {
+    assert.equal(maskToolResult({ content, ...fields }, ctx, goal), undefined);
+  }
+  assert.equal(access.mock.callCount(), 0);
+  assert.deepEqual(readdirSync(tmp), ["project"]);
+  assert.deepEqual(goal, before);
+});
+
+test("top-level shells mask text but preserve structured content and never re-mask log reads", t => {
+  const { ctx } = fixture(t);
+  for (const toolName of ["bash", "powershell"]) {
+    const goal = new SessionState().create({ objective: "work", config: { maskBytes: 512 } });
+    const output = "line of output\n".repeat(700);
+    const content = [{ type: "text" as const, text: output }];
+    const structuredContent = { output, exit_code: 0, truncated: false, wall_time_seconds: 0.1 };
+    const masked = maskToolResult({ toolName, content, structuredContent }, ctx, goal);
+    assert.equal(masked?.structuredContent, structuredContent);
+    const part = masked?.content?.[0];
+    assert.equal(part?.type, "text");
+    assert.ok(Buffer.byteLength(part.text) <= 512);
+    const savedBytes = Buffer.byteLength(output) - Buffer.byteLength(part.text);
+    assert.equal(goal.maskedToolOutputs, 1);
+    assert.equal(goal.maskedBytesSaved, savedBytes);
+    const file = goal.recentMaskedLogs![0].path;
+    assert.ok(part.text.includes(file));
+    assert.deepEqual(goal.recentMaskedLogs, [{ tool: toolName, path: file, savedBytes }]);
+    const text = readFileSync(file, "utf8");
+    assert.equal(text, output);
+    const logs = readdirSync(path.dirname(file));
+    const before = structuredClone(goal);
+    assert.equal(maskToolResult({ toolName: "read", content: [{ type: "text", text }] }, ctx, goal), undefined);
+    assert.deepEqual(readdirSync(path.dirname(file)), logs);
+    assert.deepEqual(goal, before);
+  }
+});
+
 test("masked pointers use printable names, move repeated paths to the end and keep the five newest", t => {
   const location = fixture(t);
   const state = new SessionState();
@@ -61,7 +107,9 @@ test("masked pointers use printable names, move repeated paths to the end and ke
   assert.deepEqual(logs.map(r => path.basename(r.path, ".log")), ids.slice(1));
   rmSync(logs[0].path);
   const masked = maskToolResult({ content, toolName: "replacement" }, location.ctx, goal);
-  const part = masked?.content?.[0];
+  assert.ok(masked);
+  assert.equal(Object.hasOwn(masked, "structuredContent"), false);
+  const part = masked.content?.[0];
   assert.equal(part?.type, "text");
   const savedBytes = 8000 - Buffer.byteLength(part.text);
   assert.deepEqual(goal.recentMaskedLogs, [...logs.slice(1), { tool: "replacement", path: logs[0].path, savedBytes }]);

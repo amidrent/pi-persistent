@@ -3,7 +3,7 @@ import type { CustomEntryDraft } from "@earendil-works/pi-coding-agent";
 import {
   isRecord, STATE_TYPE, WAVE_SOURCE,
   type GoalRequest, type GoalState, type GoalStatus, type Limits, type MaskedLogRef, type Origin,
-  type PersistedSnapshot, type PersistentState,
+  type BudgetReason, type InitialBaseline, type PersistedSnapshot, type PersistentState,
 } from "../types.ts";
 import { validDeliverablePath, validDuration } from "./parse.ts";
 
@@ -17,7 +17,7 @@ function initialSnapshot(): PersistedSnapshot {
   };
 }
 
-function newGoal(request: GoalRequest, generation: number, now: number): GoalState {
+function newGoal(request: GoalRequest, generation: number, now: number, baseline?: InitialBaseline): GoalState {
   return {
     verifyCmds: [], deliverables: [], verifyTimeoutSec: 120,
     tokenBudget: null, wallBudgetSec: null,
@@ -31,6 +31,7 @@ function newGoal(request: GoalRequest, generation: number, now: number): GoalSta
     continuationsInWave: 0, totalContinuations: 0,
     maskedToolOutputs: 0, maskedBytesSaved: 0, recentMaskedLogs: [], quotaWaits: 0, nextRetryAt: null,
     noProgressStreak: 0, falseDoneIntercepts: 0,
+    initialWorkspaceFp: baseline?.fp ?? null, initialWorkspaceFpState: baseline?.state ?? "legacy",
     lastWorkspaceFp: null, lastWorkspaceFpComplete: false,
     lastErrorHash: null, lastErrorTail: null, lastVerifyStatus: null,
     lastVerifyExitCode: null, lastVerifySummary: null,
@@ -48,6 +49,7 @@ const text: Check = v => typeof v === "string" && !!v.trim() && !v.includes("\0"
 const count: Check = v => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const positive: Check = v => count(v) && v !== 0;
 const optional = (check: Check): Check => v => v === null || check(v);
+const missingOr = (check: Check): Check => v => v === undefined || check(v);
 const oneOf = (...values: unknown[]): Check => v => values.includes(v);
 const nullableText = optional(v => typeof v === "string");
 const nullableCount = optional(count);
@@ -97,6 +99,8 @@ const goalFields: Record<keyof GoalState, Check> = {
   maskedToolOutputs: count, maskedBytesSaved: count, quotaWaits: count, nextRetryAt: nullableDate,
   recentMaskedLogs: v => v === undefined || (Array.isArray(v) && v.length <= MAX_MASKED_LOGS && v.every(isValidMaskedLogRef)),
   noProgressStreak: count, falseDoneIntercepts: count,
+  initialWorkspaceFp: missingOr(nullableText),
+  initialWorkspaceFpState: missingOr(oneOf("captured", "incomplete", "legacy")),
   lastWorkspaceFp: nullableText, lastWorkspaceFpComplete: flag, lastErrorHash: nullableText,
   lastErrorTail: nullableText, lastVerifyStatus: oneOf(null, "pass", "fail"),
   lastVerifyExitCode: nullableCount, lastVerifySummary: nullableText, lastTurnDigest: nullableText,
@@ -112,13 +116,18 @@ function snapshotHeader(data: unknown): data is Record<string, unknown> {
   return isRecord(data) && data.version === 1 && count(data.goalGeneration) && flag(data.statusBarEnabled);
 }
 
+function validBaseline({ initialWorkspaceFp: fp, initialWorkspaceFpState: state }: Partial<GoalState>): boolean {
+  if (state === undefined) return fp === undefined || fp === null;
+  return state === "captured" ? typeof fp === "string" : fp === null;
+}
+
 function validSnapshot(data: unknown): data is PersistedSnapshot {
   if (!snapshotHeader(data)) return false;
   const { persistent, goal } = data;
   if (!matches<PersistentState>(persistent, persistentFields)) return false;
   if (persistent.enabled !== (persistent.origin !== null)) return false;
   if (goal !== null && !matches<GoalState>(goal, goalFields)) return false;
-  if (goal && goal.generation !== data.goalGeneration) return false;
+  if (goal && (goal.generation !== data.goalGeneration || !validBaseline(goal))) return false;
   return !!goal?.persistentLinked === (persistent.origin === "goal");
 }
 
@@ -140,7 +149,11 @@ export function restoreFromBranch(manager: Branch): PersistedSnapshot | undefine
     const data = candidate(entries[i]);
     if (!validSnapshot(data)) continue;
     const saved = structuredClone(data);
-    if (saved.goal) saved.goal.recentMaskedLogs = (saved.goal.recentMaskedLogs ?? []).map(projectMaskedLogRef);
+    if (saved.goal) {
+      saved.goal.initialWorkspaceFp ??= null;
+      saved.goal.initialWorkspaceFpState ??= "legacy";
+      saved.goal.recentMaskedLogs = (saved.goal.recentMaskedLogs ?? []).map(projectMaskedLogRef);
+    }
     return saved;
   }
   return undefined;
@@ -153,6 +166,20 @@ function activeWallMs(goal: GoalState, now: number): number {
 
 export function activeWallSec(goal: GoalState, now = Date.now()): number {
   return Math.floor(activeWallMs(goal, now) / 1000);
+}
+
+export function remainingWallMs(goal: GoalState, now = Date.now()): number | null {
+  if (goal.wallBudgetSec === null) return null;
+  return Math.max(0, goal.wallBudgetSec * 1000 - activeWallMs(goal, now));
+}
+
+export function effectiveVerifyDeadlineMs(goal: GoalState, now = Date.now()): number {
+  return now + Math.min(goal.verifyTimeoutSec * 1000, remainingWallMs(goal, now) ?? Infinity);
+}
+
+export function hardLimit(goal: GoalState, now = Date.now()): BudgetReason | undefined {
+  if (goal.tokenBudget !== null && goal.tokensUsed >= goal.tokenBudget) return "tokens";
+  return remainingWallMs(goal, now) === 0 ? "wall" : undefined;
 }
 
 function waveLimitReached(goal: GoalState, proposed: number, disabled?: boolean): boolean {
@@ -232,11 +259,11 @@ export class SessionState {
     if (this.goal?.persistentLinked) this.setPersistent(null);
   }
 
-  create(request: GoalRequest, now = Date.now()): GoalState {
+  create(request: GoalRequest, now = Date.now(), baseline?: InitialBaseline): GoalState {
     this.unlink();
     this.data.goal = null;
     this.advance();
-    const goal = newGoal(request, this.goalGeneration, now);
+    const goal = newGoal(request, this.goalGeneration, now, baseline);
     this.data.goal = goal;
     if (request.persistent && !this.persistent.enabled) this.setPersistent("goal", now);
     return goal;

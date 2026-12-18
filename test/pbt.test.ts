@@ -64,6 +64,31 @@ test("seed 0x5EED1234 — wave triggers and bounded log pointers round-trip thro
   }
 });
 
+test("seed 0x5EED1234 — initial baselines survive version 1 JSON round trips and resume", () => {
+  const next = random();
+  const state = new SessionState();
+  for (let i = 0; i < 300; i++) {
+    const kind = (["captured", "incomplete", "legacy"] as const)[next(3)];
+    const fp = next(2 ** 31).toString(16).padStart(64, "0");
+    const baseline = kind === "captured" ? { state: kind, fp } : { state: kind, fp: null };
+    state.create({ objective: "check", config: { verifyCmds: ["true"] } }, 0, baseline);
+    state.transition("paused", 1);
+    const entry = JSON.parse(JSON.stringify(state.draft()));
+    if (kind === "legacy") {
+      delete entry.data.goal.initialWorkspaceFp;
+      delete entry.data.goal.initialWorkspaceFpState;
+    }
+    const branch = { getBranch: () => [entry] };
+    assert.deepEqual(restoreFromBranch(branch), state.data);
+    state.restore(branch, "tree", 2);
+    assert.equal(state.resume({}, 3), undefined);
+    assert.equal(state.goal?.initialWorkspaceFpState, kind);
+    assert.equal(state.goal?.initialWorkspaceFp, baseline.fp);
+    entry.data.goal.initialWorkspaceFp = kind === "captured" ? null : fp;
+    assert.equal(restoreFromBranch(branch), undefined);
+  }
+});
+
 test("seed 0x5EED1234 — confinement is component-based for arbitrary sibling prefixes and link targets", async t => {
   const next = random();
   const parent = mkdtempSync(path.join(os.tmpdir(), "paths-"));

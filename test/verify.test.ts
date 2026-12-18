@@ -237,10 +237,57 @@ test("slow pre-command git probe consumes the same absolute deadline and prevent
   }
 });
 
+test("expired absolute deadlines start neither the git probe nor a verification command", async t => {
+  const { cwd, file } = workspace(t);
+  const original = process.env.PATH;
+  t.after(() => { process.env.PATH = original; });
+  writeFileSync(file("git"), "#!/bin/sh\ntouch probed\nexit 128\n", { mode: 0o700 });
+  process.env.PATH = cwd + path.delimiter + original;
+  for (const deadlineMs of [Date.now() - 1, Date.now()]) {
+    const result = await runVerification(config(["touch ran"]), cwd, { deadlineMs });
+    assert.equal(result.timedOut, true);
+    assert.equal(result.exitCode, 124);
+    assert.equal(result.summary, "Verification timed out");
+    assert.equal(result.failedCommandIndex, null);
+    assert.equal(existsSync(file("probed")), false);
+    assert.equal(existsSync(file("ran")), false);
+  }
+});
+
+test("a NaN deadline fails closed before starting any verification command", async t => {
+  const { cwd, file } = workspace(t);
+  const result = await runVerification(config(["touch ran"]), cwd, { deadlineMs: Number.NaN });
+  assert.equal(result.passed, false);
+  assert.equal(result.timedOut, false);
+  assert.equal(result.cancelled, false);
+  assert.match(result.summary, /Invalid verification deadline/);
+  assert.equal(result.failedCommandIndex, null);
+  assert.equal(existsSync(file("ran")), false);
+});
+
+test("the earlier of the absolute deadline and verify timeout tears down the shell group", async t => {
+  const command = "sleep 30 & echo $! > child; echo $$ > leader; wait";
+  for (const [seconds, ms] of [[10, 500], [0.5, 10_000]]) {
+    const { cwd, file } = workspace(t);
+    const start = Date.now();
+    const result = await runVerification(config([command, "touch late"], [], seconds), cwd, {
+      deadlineMs: start + ms,
+    });
+    assert.ok(Date.now() - start < 3500);
+    assert.equal(result.timedOut, true);
+    assert.equal(result.exitCode, 124);
+    assert.equal(result.cleanupErr, null);
+    assert.equal(result.failedCommandIndex, 0);
+    assertGone(file("child"));
+    assertGone(file("leader"));
+    assert.equal(existsSync(file("late")), false);
+  }
+});
+
 test("unavailable shell and pre-abort fail without starting the next command", async t => {
   const { cwd } = workspace(t);
   const signal = AbortSignal.abort();
-  const cancelled = await runVerification(config(["true"]), cwd, signal);
+  const cancelled = await runVerification(config(["true"]), cwd, { signal });
   assert.equal(cancelled.cancelled, true);
   assert.equal(cancelled.passed, false);
   const original = process.env.PATH;
@@ -327,7 +374,7 @@ test("an escaped stdout holder fails closed with an explicit cleanup error withi
 test("native abort interrupts an in-flight verification process group", async t => {
   const { cwd, file } = workspace(t);
   const controller = new AbortController();
-  const running = runVerification(config(["sleep 30 & echo $! > child; wait"]), cwd, controller.signal);
+  const running = runVerification(config(["sleep 30 & echo $! > child; wait"]), cwd, { signal: controller.signal });
   for (let i = 0; i < 300 && !existsSync(file("child")); i++) await delay(10);
   const start = performance.now();
   controller.abort();
@@ -351,12 +398,12 @@ test("both success and failure shortcuts require complete matching fingerprints"
     goal.lastVerifyStatus = status;
     goal.verifiedCompleteGen = status === "pass" ? goal.generation : null;
     goal.verifiedCompleteFp = status === "pass" ? fp : null;
-    const cached = await runVerification(configToRun, cwd, undefined, goal);
+    const cached = await runVerification(configToRun, cwd, { cache: goal });
     assert.equal(cached.cached, true);
     assert.equal(cached.passed, status === "pass");
     assert.equal(existsSync(file("ran")), false);
     goal.lastWorkspaceFpComplete = false;
-    assert.equal((await runVerification(configToRun, cwd, undefined, goal)).cached, false);
+    assert.equal((await runVerification(configToRun, cwd, { cache: goal })).cached, false);
     assert.equal(existsSync(file("ran")), true);
     rmSync(file("ran"));
   }
@@ -364,7 +411,7 @@ test("both success and failure shortcuts require complete matching fingerprints"
   truncateSync(file("large"), 10 * 1024 * 1024 + 1);
   goal.lastWorkspaceFp = (await computeWorkspaceFingerprint(cwd)).fp;
   goal.lastWorkspaceFpComplete = true;
-  const result = await runVerification(configToRun, cwd, undefined, goal);
+  const result = await runVerification(configToRun, cwd, { cache: goal });
   assert.equal(result.cached, false);
   assert.equal(result.passed, true);
   assert.equal(result.postFp.complete, false);

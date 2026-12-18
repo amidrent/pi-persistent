@@ -1,5 +1,6 @@
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { effectiveVerifyDeadlineMs, hardLimit } from "../state/store.ts";
 import type { GoalState } from "../types.ts";
 import { runVerification, type VerificationResult } from "../verify/runner.ts";
 import type { LoopHost } from "./host.ts";
@@ -49,12 +50,15 @@ async function requestCompletion(loop: LoopHost, ctx: ExtensionContext, native?:
   const goal = loop.state.goal;
   if (goal?.status !== "active") return reply("No active goal.", true);
   if (native?.aborted) return reply("Completion cancelled.", true);
+  if (hardLimit(goal)) return reply("Goal budget reached. No completion recorded.", true);
   if (mechanical(goal)) {
     const startGen = loop.state.goalGeneration;
-    const result = await loop.operation(signal => runVerification(goal, ctx.cwd, signal), native);
+    const deadlineMs = effectiveVerifyDeadlineMs(goal);
+    const result = await loop.operation(signal => runVerification(goal, ctx.cwd, { signal, deadlineMs }), native);
     if (!result || result.cancelled || loop.state.goalGeneration !== startGen) {
       return reply("Verification cancelled or goal changed. No completion recorded.", true);
     }
+    if (hardLimit(goal)) return reply("Goal budget reached. No completion recorded.", true);
     recordVerification(goal, result);
     if (!result.passed) {
       goal.falseDoneIntercepts++;
@@ -95,8 +99,10 @@ function registerCreation(loop: LoopHost): void {
         return reply("An unfinished goal exists. Ask the user to use /goal --replace or /goal clear.", true);
       }
       const goal = loop.state.create({ objective, config: { tokenBudget: tokenBudget ?? null } });
+      loop.claimActiveRun(goal.id);
       loop.persist(ctx);
-      loop.send("active", goal, ctx.isIdle());
+      if (ctx.isIdle()) loop.dispatchPursuit(ctx, "active", goal);
+      else loop.send("active", goal, false);
       return report(goal);
     },
   });

@@ -84,7 +84,8 @@ export function maskText(text: string, limit: number, location: LogLocation) {
   return { text: result, omittedBytes, logPath: log.path, savedBytes: bytes.length - Buffer.byteLength(result) };
 }
 
-function rememberLog(goal: GoalState, toolName: string | undefined, path: string, savedBytes: number): void {
+function rememberLog(goal: GoalState, toolName: string | undefined, path: string | undefined, savedBytes: number): void {
+  if (!path) return;
   const tool = toolName?.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, MAX_MASKED_TOOL_CHARS) || "tool";
   const ref = normalizeMaskedLogRef({ tool, path, savedBytes });
   if (!ref) return;
@@ -93,10 +94,19 @@ function rememberLog(goal: GoalState, toolName: string | undefined, path: string
   goal.recentMaskedLogs = logs.slice(-MAX_MASKED_LOGS);
 }
 
+type MaskEvent = Pick<ToolResultEvent, "content"> &
+  Partial<Pick<ToolResultEvent, "toolName" | "parentToolCallId" | "structuredContent">>;
+
+function isMaskExempt(event: MaskEvent, goal: GoalState): boolean {
+  if (goal.status !== "active" || goal.maskBytes <= 0) return true;
+  if (event.parentToolCallId != null || event.toolName === "read") return true;
+  return event.structuredContent !== undefined && event.toolName !== "bash" && event.toolName !== "powershell";
+}
+
 export function maskToolResult(
-  event: Pick<ToolResultEvent, "content"> & { toolName?: string }, ctx: ExtensionContext, goal: GoalState | null,
+  event: MaskEvent, ctx: ExtensionContext, goal: GoalState | null,
 ): ToolResultEventResult | undefined {
-  if (goal?.status !== "active" || goal.maskBytes <= 0) return undefined;
+  if (!goal || isMaskExempt(event, goal)) return undefined;
   const parts = event.content.filter(c => c.type === "text");
   if (!parts.length) return undefined;
   const masked = maskText(parts.map(p => p.text).join("\n"), goal.maskBytes, {
@@ -105,8 +115,10 @@ export function maskToolResult(
   if (!masked) return undefined;
   goal.maskedToolOutputs++;
   goal.maskedBytesSaved += masked.savedBytes;
-  if (masked.logPath) rememberLog(goal, event.toolName, masked.logPath, masked.savedBytes);
+  rememberLog(goal, event.toolName, masked.logPath, masked.savedBytes);
   const first = event.content.findIndex(c => c.type === "text");
-  const content = event.content.filter((c, index) => c.type !== "text" || index === first);
-  return { content: content.map(c => c.type === "text" ? { type: "text", text: masked.text } : c) };
+  const content = event.content.filter((c, index) => c.type !== "text" || index === first)
+    .map(c => c.type === "text" ? { type: "text" as const, text: masked.text } : c);
+  // Pi drops structured results on content replacement unless both fields are returned.
+  return event.structuredContent === undefined ? { content } : { content, structuredContent: event.structuredContent };
 }

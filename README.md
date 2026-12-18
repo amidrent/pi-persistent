@@ -6,7 +6,7 @@ Give Pi a goal, a way to check it, and room to keep working across turns. The ex
 /goal --persistent --verify "npm test" --deliverable dist/report.json Fix the report generator and rebuild the sample report
 ```
 
-Pi runs the checks at a natural stopping point. If they fail, the next turn gets the evidence. If they pass, the goal ends. **Choose checks that cover the whole objective.** A passing command or an existing file alone can be too weak.
+Pi runs the checks at a natural stopping point. If they fail, the next turn gets the evidence. In **1.1.1**, passing checks finish a new goal automatically only when Pi can also verify a change to the workspace or a listed deliverable. **Choose checks that cover the whole objective.**
 
 ## Install
 
@@ -113,7 +113,7 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) for per-task breakdowns, cache-hit an
 | --- | --- |
 | `--persistent`, `--no-persistent` | Request linked reasoning or leave manual settings alone. |
 | `--verify "command"`, `--deliverable path` | Repeat either. All commands must exit zero and all artifacts must exist and be nonempty. |
-| `--verify-timeout 120s` | One deadline for fingerprinting, commands, artifact checks and the final fingerprint. |
+| `--verify-timeout 120s` | One deadline for fingerprinting, commands, artifact checks and the final fingerprint, capped by the remaining `--wall` time. An exhausted budget wins over a pass. |
 | `--tokens N`, `--wall 2h` | Unlimited by default. Accounting includes tool turns and cache tokens. Pauses and quota waits are excluded from active wall time. |
 | `--wave-turns 0` | No turn-count rotation by default. A positive integer rotates after that many assistant turns, not tool calls. `--max-turns` is an alias; use only one spelling. |
 | `--wave-context auto` | Rotate near Pi's compaction threshold. Use an integer from `1` to `100`, optionally followed by `%`, for a fixed percentage of the full window. |
@@ -122,7 +122,9 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) for per-task breakdowns, cache-hit an
 | `--quota-waits 3`, `--quota-backoff 60s` | Retry quota errors from an idle timer with increasing delays capped at four times the base. Zero waits disables retries. |
 | `--mask-bytes 6144` | Shorten large text tool results during pursuit. Zero disables masking. |
 
-Without mechanical checks, completion requires `update_goal` after a review of the actual results. With checks, premature completion fails and Pi can finish automatically at settlement. Other provider errors block the goal. A reload pauses active pursuit. Resume, fork and tree navigation recover the latest valid snapshot on the selected branch.
+Without mechanical checks, completion requires `update_goal` after a review of the actual results. With checks, Pi captures a baseline before starting pursuit. If nothing changed or the baseline is incomplete, use `update_goal` after confirming the objective is satisfied. The checks still have to pass. Older version 1 snapshots without a baseline retain their original completion rules.
+
+Other provider errors block the goal. A reload pauses active pursuit. Resume, fork and tree navigation recover the latest valid snapshot on the selected branch.
 
 ### When a wave rotates
 
@@ -138,11 +140,13 @@ After Pi compacts an active goal, a fixed copy of the objective, checks, deliver
 
 The SHA-256 fingerprint covers Git state and changed content, or a sorted walk outside Git, plus explicitly listed artifacts even when ignored by Git. Files over 10 MiB, walks over 20,000 entries and other incomplete observations disable reuse of both passes and failures. Name ignored inputs explicitly when they affect a check. External services are outside the fingerprint. Resume a blocked goal to retry after a change outside the workspace.
 
-Oversized text observations keep up to 20 leading and 35 trailing lines, with UTF-8-safe byte trimming. Full logs are private files under `<os.tmpdir()>/pi-persistent-logs/<sessionId>/` outside the workspace. Very small limits can omit the path from the shortened observation. Recent paths can still appear in goal snapshots and model context. Logs may contain sensitive output and remain until removed or cleaned by the operating system.
+Masking shortens top-level shell and unstructured text observations. It preserves `bash` and `powershell` structured results and skips `read`, nested tool calls and other structured results. Shortened text keeps up to 20 leading and 35 trailing lines, with UTF-8-safe byte trimming. Full logs are private files under `<os.tmpdir()>/pi-persistent-logs/<sessionId>/` outside the workspace. Very small limits can omit the path from the shortened observation. Recent paths can still appear in goal snapshots and model context. Logs may contain sensitive output and remain until removed or cleaned by the operating system.
 
 ### Cancellation and RPC
 
-Use Escape or Ctrl+C in the TUI, or `/goal pause` or `/goal clear` in either interface. Streaming abort pauses the goal. An abort during `update_goal` reaches the verifier through Pi's native signal. Cancellation signals the detached process group and escalates to a forced stop if needed.
+Use Escape or Ctrl+C in the TUI, or `/goal pause` or `/goal clear` in either interface. Pause and clear abort goal-owned work, including pending starts. A goal created or resumed during unrelated work waits for idle; cancelling it leaves that work running.
+
+Streaming abort pauses the goal. An abort during `update_goal` reaches the verifier through Pi's native signal. Cancellation and timeouts stop the shell verifier's detached process group. Git probes stop the direct Git child; filesystem checks observe deadlines between operations.
 
 Normal autonomous continuations happen before settlement. Quota waits settle immediately and run on a cancellable timer. New input, another run, a session switch or shutdown cancels the wait. BB Stop closes the RPC session. In standalone Pi 1.10.0 RPC, raw `abort` alone does not signal an already running natural-yield verification or idle timer. Send `/goal pause`, `/goal clear` or close stdin for those cases.
 
@@ -162,6 +166,6 @@ npm run check
 npm run test:mutants
 ```
 
-The load check intentionally searches for a nonexistent model. The mutation runner uses a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. See the [1.1 specification](docs/SPEC_V1_1.md) and [implementation tickets](docs/TICKETS_V1_1.md) for the seven mutations and acceptance criteria.
+The load check intentionally searches for a nonexistent model. The mutation runner uses a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. See the [1.1 specification](docs/SPEC_V1_1.md) and [implementation tickets](docs/TICKETS_V1_1.md) for the original seven mutations and acceptance criteria. The 1.1.1 suite adds mutations for structured shell results, wall-limit precedence and zero-edit completion.
 
 MIT licensed. See [LICENSE](LICENSE).

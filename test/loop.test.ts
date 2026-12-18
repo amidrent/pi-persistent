@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after, type TestContext } from "node:test";
 import { runInNewContext } from "node:vm";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTick, setTimeout as delay } from "node:timers/promises";
 import { Agent, type AgentMessage, type AgentToolResult, type BeforeToolCallResult } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, type AssistantMessageEventStream, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import type {
@@ -16,6 +17,7 @@ import { GoalLoop, tokenDeltaFromUsage } from "../src/harness/loop.ts";
 import { registerTools } from "../src/harness/tools.ts";
 import { registerVirtualModels } from "../src/model-layer/virtual-models.ts";
 import { restoreFromBranch } from "../src/state/store.ts";
+import { computeWorkspaceFingerprint } from "../src/verify/fingerprint.ts";
 import { EVENT_TYPE, STATE_TYPE, WAVE_SOURCE, type PersistedSnapshot } from "../src/types.ts";
 
 const agentDir = mkdtempSync(path.join(os.tmpdir(), "loop-agent-"));
@@ -47,7 +49,7 @@ type Tool = {
     Promise<AgentToolResult<unknown>>;
 };
 type TurnOptions = { tools?: number; entries?: SessionBoundaryDraft[]; status?: number; noRequest?: boolean };
-type Message = { customType: string; content: string; details: { kind: string } };
+type Message = { customType: string; content: string; details: { kind: string; goalId: string; generation: number } };
 
 class Host {
   readonly handlers = new Map<string, Handler>();
@@ -122,6 +124,7 @@ class Host {
       mode, cwd: this.cwd, model, hasUI: mode !== "print", thinkingLevel: "low",
       modelRegistry: { isUsingOAuth: () => this.oauth, find: () => model },
       isIdle: () => this.idle, abort: () => { this.aborted++; }, hasPendingMessages: () => this.pending,
+      waitForIdle: async () => {},
       getContextUsage: () => this.usage,
       sessionManager: { getBranch: () => this.branch, getSessionId: () => "loop" },
       ui: {
@@ -149,8 +152,10 @@ class Host {
   fire<T = unknown>(name: string, event = {}): T {
     return this.handlers.get(name)!({ type: name, ...event }, this.ctx) as T;
   }
-  begin(): void {
-    this.fire("before_agent_start");
+  get triggers() { return this.sent.filter(item => item.triggerTurn).map(item => item.message); }
+  get startMessage() { return { ...this.triggers.at(-1)!, role: "custom" as const, timestamp: 1, display: true }; }
+  begin(message?: Message): void {
+    this.fire("before_agent_start", message ? { messageType: "custom", message } : { messageType: "user", prompt: "user" });
     this.fire("agent_start");
   }
   request() {
@@ -191,12 +196,54 @@ function snapshot(result?: BoundaryResult): PersistedSnapshot {
   return draft.data as PersistedSnapshot;
 }
 
-async function waitForFile(file: string) {
-  for (let i = 0; i < 500; i++) {
-    if (existsSync(file) && readFileSync(file).length) return;
-    await delay(10);
+async function until(ready: () => boolean, label: string, timeout = 1000) {
+  const end = performance.now() + timeout;
+  while (!ready()) {
+    assert.ok(performance.now() < end, `Timed out waiting for ${label}`);
+    await delay(5);
   }
-  assert.fail("verification process did not start");
+}
+
+function waitForFile(file: string) {
+  return until(() => existsSync(file) && readFileSync(file, "utf8").includes("\n"), "verification process", 5000);
+}
+
+function latch() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
+function barrier() {
+  const entered = latch();
+  const exit = latch();
+  return { entered: entered.ready, release: exit.release, handler: () => { entered.release(); return exit.ready; } };
+}
+
+// Pi may already report idle while other settled handlers are still running.
+function holdIdle(h: Host) {
+  const idle = latch();
+  h.idle = false;
+  Object.assign(h.ctx, { waitForIdle: () => idle.ready });
+  return async () => {
+    h.idle = true;
+    idle.release();
+    await nextTick();
+  };
+}
+
+async function orderedRunner(h: Host, handlers: Record<string, Handler>, first = false) {
+  const { ExtensionRunner, SessionManager, createExtensionRuntime } = await import("@earendil-works/pi-coding-agent");
+  const extension = (name: string, map: [string, Handler][]) => ({
+    path: name, handlers: new Map(map.map(([event, handler]) => [event, [handler]])),
+  });
+  const ordered = [extension("persistent", [...h.handlers]), extension("observer", Object.entries(handlers))];
+  if (first) ordered.reverse();
+  const runner = new ExtensionRunner(ordered as unknown as ConstructorParameters<typeof ExtensionRunner>[0],
+    createExtensionRuntime(), h.cwd, SessionManager.inMemory(h.cwd), h.ctx.modelRegistry);
+  runner.createContext = () => h.ctx;
+  runner.onError(error => assert.fail(error.error));
+  return runner;
 }
 
 test("idle parity, command dispatch, dynamic tool exposure and inherited status bar", async t => {
@@ -232,6 +279,233 @@ test("idle parity, command dispatch, dynamic tool exposure and inherited status 
   await h.command("clear");
   assert.equal(h.state.goal, null);
   assert.equal(h.state.persistent.enabled, false);
+});
+
+async function prepareStart(h: Host, source: string) {
+  await h.command("unique-cancel-marker");
+  if (source === "resume") {
+    await h.command("pause");
+    await h.command("resume");
+  } else if (source === "wave") {
+    await h.turn();
+    h.fire("agent_settled", { aborted: false });
+    await h.command("wave");
+  } else if (source === "quota") {
+    await h.turn(assistant("", "rate_limit"));
+    await h.settle();
+    h.goal.nextRetryAt = Date.now();
+    h.fire("agent_settled", { aborted: false });
+    await until(() => h.triggers.length >= 2, "quota start");
+    assert.equal(h.triggers.length, 2);
+  }
+  const message = h.startMessage;
+  assert.equal(message.details.goalId, h.goal.id);
+  assert.equal(message.details.generation, h.state.goalGeneration);
+  assert.equal(h.loop.ownsCurrentOrPendingRun(h.goal.id), true);
+  return message;
+}
+
+const beforeCompact = { reason: "threshold", branchEntries: [], signal: new AbortController().signal };
+const stoppedTool = { block: true, terminate: true, reason: "Goal stopped" };
+
+async function stopBeforeTransport(h: Host, source: string, point: string, action: string) {
+  const message = await prepareStart(h, source);
+  const pause = barrier();
+  const runner = await orderedRunner(h, { before_agent_start: pause.handler }, point === "prepare");
+  h.idle = false;
+  const starting = runner.emitBeforeAgentStart({ messageType: "custom", message }, { cwd: h.cwd });
+  await pause.entered;
+  if (point === "message") {
+    pause.release();
+    await starting;
+    await runner.emit({ type: "agent_start" });
+    h.fire("turn_start");
+    assert.equal(await runner.emitMessageEnd({ type: "message_end", message }), undefined);
+  }
+  await h.command(action);
+  await h.command(action);
+  pause.release();
+  await starting;
+  if (point !== "message") {
+    await runner.emit({ type: "agent_start" });
+    const neutral = await runner.emitMessageEnd({ type: "message_end", message });
+    assert.deepEqual(neutral, { ...message, content: "", display: false });
+  }
+  assert.equal(h.aborted, 1, `${source} ${point} ${action}`);
+  assert.deepEqual(h.fire("tool_call"), stoppedTool);
+  assert.deepEqual(h.fire("session_before_compact", beforeCompact), { cancel: true });
+  const writes = h.branch.length;
+  h.idle = true;
+  await runner.emit({ type: "agent_settled", aborted: true });
+  assert.equal(h.branch.length, writes);
+  assert.equal(h.loop.ownsCurrentOrPendingRun(message.details.goalId), false);
+  assert.equal(h.state.goal?.status, action === "pause" ? "paused" : undefined);
+  assert.equal(h.fire("session_before_compact", { ...beforeCompact, reason: "manual" }), undefined);
+  assert.equal(h.fire("tool_call"), undefined);
+  h.begin();
+  const keep = { ...message, customType: "other", content: "keep" };
+  const empty = { ...message, details: {}, content: "" };
+  assert.deepEqual(await runner.emitContext([message, keep, empty]), [keep]);
+  assert.equal(h.aborted, 1);
+}
+
+for (const source of ["create", "resume", "wave", "quota"]) {
+  test(`${source} start: stop before and after before_agent_start and after message_end is monotonic`, async t => {
+    for (const point of ["prepare", "second", "message"]) {
+      for (const action of ["pause", "clear"]) await stopBeforeTransport(new Host(t), source, point, action);
+    }
+  });
+}
+
+test("ENOSPC writing the cancellation marker cannot prevent a pre-transport pause or clear", async t => {
+  for (const action of ["pause", "clear"]) {
+    const h = new Host(t);
+    const message = await prepareStart(h, "create");
+    const held = barrier();
+    let requests = 0;
+    const agent = new Agent({
+      initialState: { model },
+      async transformContext(messages) {
+        await held.handler();
+        return messages;
+      },
+      streamFn(_model, _ctx, options) {
+        if (options?.signal?.aborted) return transport({ ...assistant(), stopReason: "aborted" });
+        requests++;
+        return transport(assistant());
+      },
+    });
+    h.idle = false;
+    h.begin(message);
+    h.ctx.abort = () => { h.aborted++; agent.abort(); };
+    const run = agent.prompt(message);
+    await held.entered;
+    assert.match(JSON.stringify(agent.state.messages), /unique-cancel-marker/);
+    const append = h.loop.pi.appendEntry;
+    const abortsAtWrite: number[] = [];
+    h.loop.pi.appendEntry = (type, data) => {
+      if (type !== "pi-persistent-cancelled-start") return append(type, data);
+      abortsAtWrite.push(h.aborted);
+      throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+    };
+    const notify = t.mock.method(h.ctx.ui, "notify");
+    const stopping = h.command(action);
+    held.release();
+    await Promise.all([stopping, run]);
+    assert.deepEqual(abortsAtWrite, [1]);
+    assert.equal(h.aborted, 1);
+    assert.equal(requests, 0);
+    assert.deepEqual(h.fire("tool_call"), stoppedTool);
+    assert.deepEqual(h.fire("context", { messages: [message] }), { messages: [] });
+    if (action === "pause") assert.equal(h.goal.status, "paused");
+    else assert.equal(h.state.goal, null);
+    assert.match(h.notices.join("\n"), /Could not persist cancellation marker: .*ENOSPC/);
+    assert.equal(notify.mock.calls[0].arguments[1], "warning");
+  }
+});
+
+test("failed preparation leaves no abort on idle stop, and stale generations cannot take over on resume", async t => {
+  const h = new Host(t);
+  await h.command("old");
+  const old = h.startMessage;
+  // _prepareRun failed without reaching before_agent_start or agent_settled.
+  await h.command("pause");
+  assert.equal(h.aborted, 0);
+  assert.equal(h.loop.ownsCurrentOrPendingRun(old.details.goalId), false);
+  await h.command("resume");
+  const fresh = h.startMessage;
+  assert.notEqual(old.details.generation, fresh.details.generation);
+  h.idle = false;
+  h.begin(old);
+  assert.equal(h.aborted, 1);
+  h.fire("agent_settled", { aborted: true });
+  assert.equal(h.goal.status, "active");
+  h.begin(fresh);
+  assert.equal(h.aborted, 1);
+  assert.deepEqual(h.fire("context", { messages: [old, fresh] }), { messages: [fresh] });
+  await h.command("pause");
+  assert.equal(h.aborted, 2);
+});
+
+test("a queued start rechecks identity, generation, status and budget even without a preceding stop", async t => {
+  for (const change of ["goalId", "generation", "status", "wall"]) {
+    const h = new Host(t);
+    await h.command("--wall 1s work");
+    const message = structuredClone(h.startMessage);
+    if (change === "goalId") message.details.goalId = "other";
+    if (change === "generation") message.details.generation--;
+    if (change === "status") h.goal.status = "paused";
+    if (change === "wall") h.goal.wallStartedAt -= 1100;
+    h.idle = false;
+    h.begin(message);
+    assert.equal(h.aborted, 1, change);
+    assert.deepEqual(h.fire("context", { messages: [message] }), { messages: [] });
+    assert.equal(h.loop.wire.userTurnSeq, 0);
+    if (change === "wall") assert.equal(h.goal.budgetExceededReason, "wall");
+  }
+});
+
+test("restored goals own user prompts, and create_goal claims an in-flight user turn", async t => {
+  for (const source of ["tree", "tool"]) {
+    const h = new Host(t);
+    if (source === "tree") {
+      await h.command("work");
+      h.fire("session_tree");
+    }
+    h.idle = false;
+    h.begin();
+    if (source === "tool") {
+      h.fire("turn_start");
+      const result = await h.tools.get("create_goal")!.execute("call", { objective: "work" }, undefined, undefined, h.ctx);
+      assert.ok(!result.isError);
+      assert.equal(h.triggers.length, 0);
+    }
+    assert.equal(h.loop.ownsCurrentOrPendingRun(h.goal.id), true);
+    await h.command("pause");
+    assert.equal(h.aborted, 1);
+    assert.deepEqual(h.fire("tool_call"), stoppedTool);
+    await h.command("clear");
+    assert.equal(h.aborted, 1);
+    h.fire("agent_settled", { aborted: true });
+    assert.equal(h.state.goal, null);
+    assert.equal(h.fire("tool_call"), undefined);
+  }
+});
+
+test("replacement aborts pending or streaming A once; B waits for idle and remains cancellable", async t => {
+  for (const started of [false, true]) {
+    for (const clear of [false, true]) {
+      const h = new Host(t);
+      await h.command("first");
+      const old = h.startMessage;
+      const release = holdIdle(h);
+      if (started) {
+        h.begin(old);
+        h.fire("turn_start");
+        h.request();
+      }
+      await h.command("--replace second");
+      assert.equal(h.aborted, 1);
+      assert.deepEqual(h.active, ["read", "create_goal"]);
+      assert.equal(h.triggers.length, 1);
+      assert.equal(h.loop.ownsCurrentOrPendingRun(h.goal.id), false);
+      if (!started) {
+        h.begin(old);
+        assert.deepEqual(h.fire("context", { messages: [old] }), { messages: [] });
+      } else assert.equal(h.fire("context", { messages: [old] }), undefined);
+      if (clear) await h.command("clear");
+      assert.equal(h.aborted, 1);
+      h.fire("agent_settled", { aborted: true });
+      assert.equal(h.triggers.length, 1);
+      await release();
+      assert.equal(h.triggers.length, clear ? 1 : 2);
+      if (!clear) {
+        assert.equal(h.goal.status, "active");
+        assert.match(h.startMessage.content, /second/);
+        assert.equal(h.loop.ownsCurrentOrPendingRun(h.goal.id), true);
+      }
+    }
+  }
 });
 
 test("statusbar off and on immediately clear and restore the active goal in Pi", async t => {
@@ -284,6 +558,27 @@ test("TUI requests consent for replacement and RPC, print and JSON never open a 
     assert.equal(h.confirmations, confirms);
     assert.equal(h.state.persistent.enabled, false);
   }
+});
+
+test("new input aborts a pending replacement confirmation without changing the existing goal", async t => {
+  const h = new Host(t, "tui");
+  await h.command("existing");
+  const before = h.state.snapshot();
+  const confirmation = latch();
+  let signal: AbortSignal | undefined;
+  h.ctx.ui.confirm = async (_, _text, options) => {
+    signal = options?.signal;
+    await confirmation.ready;
+    return true;
+  };
+  const replacing = h.command("candidate");
+  assert.ok(signal && !signal.aborted);
+  h.fire("input");
+  assert.ok(signal.aborted);
+  confirmation.release();
+  await replacing;
+  assert.deepEqual(h.state.snapshot(), before);
+  assert.equal(h.triggers.length, 1);
 });
 
 test("goal, manual command, shortcut, virtual model and CLI ownership are deterministic", async t => {
@@ -455,6 +750,7 @@ test("real pi-agent-core Agent stops at one transport and one budget transition,
   assert.equal(h.aborted, 1);
   assert.equal(h.goal.tokensUsed, 10);
   assert.equal(tools, 2);
+  assert.deepEqual(h.fire("session_before_compact", beforeCompact), { cancel: true });
   assert.ok(abortedStreams <= 1);
   assert.deepEqual(h.fire("tool_call"), { block: true, terminate: true, reason: "Goal budget reached" });
   h.fire("agent_settled", { aborted: true });
@@ -466,6 +762,48 @@ test("real pi-agent-core Agent stops at one transport and one budget transition,
   assert.equal(h.goal.totalTurns, 1);
   assert.equal(h.goal.tokensUsed, 10);
   assert.equal(h.aborted, 1);
+});
+
+test("real pi-agent-core Agent skips remaining sequential tools on goal stop and restores them next run", async t => {
+  for (const action of ["pause", "clear"]) {
+    const h = new Host(t);
+    await h.command("task");
+    h.idle = false;
+    h.begin(h.startMessage);
+    const executed: string[] = [];
+    let requests = 0;
+    const agent = new Agent({
+      initialState: { model, tools: [{
+        name: "probe", label: "Probe", description: "Record executions", parameters: Type.Object({}),
+        executionMode: "sequential",
+        async execute(id) {
+          executed.push(id);
+          if (id === "first") await h.command(action);
+          return { content: [{ type: "text", text: id }], details: {} };
+        },
+      }] },
+      streamFn(_model, _ctx, options) {
+        if (options?.signal?.aborted) return transport({ ...assistant(), stopReason: "aborted" });
+        requests++;
+        if (requests === 1) return transport(toolRequest(["first", "never"]));
+        return transport(requests === 2 ? toolRequest(["ordinary"]) : assistant());
+      },
+      beforeToolCall: async () => h.fire<BeforeToolCallResult | undefined>("tool_call"),
+    });
+    h.ctx.abort = () => { h.aborted++; agent.abort(); };
+    agent.subscribe(event => { if (event.type === "turn_start") h.fire("turn_start"); });
+    await agent.prompt("start");
+    assert.deepEqual(executed, ["first"]);
+    assert.equal(requests, 1);
+    assert.equal(h.aborted, 1);
+    assert.deepEqual(h.fire("tool_call"), stoppedTool);
+    h.fire("agent_settled", { aborted: true });
+    h.begin();
+    await agent.prompt("ordinary");
+    assert.deepEqual(executed, ["first", "ordinary"]);
+    assert.equal(requests, 3);
+    assert.equal(h.aborted, 1);
+  }
 });
 
 test("expired wall budget is scoped to the active turn and resume must cover the right limit", async t => {
@@ -719,6 +1057,207 @@ const evidence = "verification ".repeat(200) + "unique-final-marker";
 const pointer = { tool: "bash", path: "logs/previous.log", savedBytes: 7000 };
 const checkpoint = { role: "compactionSummary", summary: "same", timestamp: 42, tokensBefore: 1000 };
 
+async function assertUnrelatedTurn(h: Host) {
+  h.fire("turn_start");
+  assert.equal(h.fire("tool_call"), undefined);
+  const messages = [checkpoint, assistant("unrelated")];
+  const context = h.fire<ContextEvent | undefined>("context", { messages });
+  assert.doesNotMatch(JSON.stringify(context?.messages ?? messages), /private-B|goal_contract/);
+  assert.equal(h.request(), undefined);
+  assert.equal(h.loop.wire.controls.activeWindow, false);
+  assert.deepEqual(h.active, ["read", "create_goal"]);
+  const content = [{ type: "text", text: "x".repeat(9000) }];
+  assert.equal(h.fire("tool_result", { toolName: "bash", content }), undefined);
+  assert.equal(await h.end(toolRequest(), { tools: 2 }), undefined);
+  assert.equal(h.goal.tokensUsed, 0);
+  assert.equal(h.goal.totalTurns, 0);
+  assert.equal(h.goal.maskedToolOutputs, 0);
+}
+
+test("multi-turn U ignores deferred persistent B across native compaction and delayed settlement", async t => {
+  const h = new Host(t);
+  const releaseIdle = holdIdle(h);
+  h.begin();
+  await h.turn(toolRequest(), { tools: 2 });
+  const tools = t.mock.method(h.loop.pi, "setActiveTools");
+  await h.command("--persistent --verify 'touch checked; false' private-B");
+  assert.equal(h.state.persistent.origin, "goal");
+  await assertUnrelatedTurn(h);
+  const branchEntries = new Proxy([], { get: () => assert.fail("must not scan unrelated activity") });
+  assert.equal(h.fire("session_before_compact", { ...beforeCompact, branchEntries }), undefined);
+  h.fire("session_compact", { fromExtension: false, reason: "threshold" });
+  await assertUnrelatedTurn(h);
+  assert.equal(await h.settle(), undefined);
+  assert.equal(h.goal.lastVerifyStatus, null);
+  assert.equal(existsSync(h.file("checked")), false);
+  assert.equal(tools.mock.callCount(), 0);
+  const pause = barrier();
+  const runner = await orderedRunner(h, { agent_settled: pause.handler });
+  h.idle = true;
+  const settling = runner.emit({ type: "agent_settled", aborted: true });
+  await pause.entered;
+  await nextTick();
+  assert.equal(h.triggers.length, 0);
+  assert.equal(h.goal.status, "active");
+  assert.equal(h.aborted, 0);
+  pause.release();
+  await settling;
+  await releaseIdle();
+  assert.equal(h.triggers.length, 1);
+  assert.match(h.startMessage.content, /private-B/);
+  assert.deepEqual(h.active, ["read", "create_goal", "get_goal", "update_goal"]);
+  h.idle = false;
+  h.begin(h.startMessage);
+  h.fire("turn_start");
+  assert.match(JSON.stringify(h.request()), /persistent_mode/);
+  await h.end(assistant());
+  assert.equal((await h.settle())?.continue, true);
+  assert.equal(h.goal.totalTurns, 1);
+  assert.equal(h.goal.lastVerifyStatus, "fail");
+  assert.equal(existsSync(h.file("checked")), true);
+  await h.command("pause");
+  assert.equal(h.aborted, 1);
+  h.fire("agent_settled", { aborted: true });
+  assert.equal(h.goal.status, "paused");
+});
+
+test("pausing deferred B cancels dispatch but keeps linked reasoning off U until settlement", async t => {
+  const h = new Host(t);
+  const release = holdIdle(h);
+  h.begin();
+  await h.command("--persistent private-B");
+  await h.command("pause");
+  assert.equal(h.goal.status, "paused");
+  assert.equal(h.state.persistent.origin, "goal");
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.aborted, 0);
+  await assertUnrelatedTurn(h);
+  h.fire("agent_settled", { aborted: false });
+  await release();
+  assert.equal(h.triggers.length, 0);
+  h.begin();
+  assert.match(JSON.stringify(h.request()), /persistent_mode/);
+});
+
+test("deferred replacement preserves manual or CLI wire ownership and never stops the unrelated run", async t => {
+  for (const origin of ["manual", "cli"] as const) {
+    const h = new Host(t);
+    h.state.setPersistent(origin);
+    await h.command("stored");
+    await h.command("pause");
+    const release = holdIdle(h);
+    h.begin();
+    await h.command("--replace --persistent new");
+    assert.equal(h.state.persistent.origin, origin);
+    assert.match(JSON.stringify(h.request()), /persistent_mode/);
+    assert.equal(await h.turn(assistant("", "rate_limit")), undefined);
+    assert.equal(await h.settle(), undefined);
+    assert.equal(h.goal.status, "active");
+    await h.command("pause");
+    await h.command("clear");
+    assert.equal(h.aborted, 0);
+    assert.equal(h.state.persistent.origin, origin);
+    h.fire("agent_settled", { aborted: false });
+    await release();
+    assert.equal(h.triggers.length, 1);
+    assert.equal(h.fire("tool_call"), undefined);
+  }
+});
+
+test("after unrelated settlement both a fresh idle goal and a subsequent user run can take ownership", async t => {
+  const h = new Host(t);
+  h.idle = false;
+  h.begin();
+  await h.turn();
+  h.idle = true;
+  h.fire("agent_settled", { aborted: false });
+  await h.command("work");
+  assert.ok(h.active.includes("get_goal"));
+  h.idle = false;
+  h.begin(h.startMessage);
+  assert.equal(snapshot(await h.turn()).goal?.totalTurns, 1);
+  h.fire("agent_settled", { aborted: false });
+  h.begin();
+  await h.command("clear");
+  assert.equal(h.aborted, 1);
+});
+
+test("manual compaction success and failure release deferred create/resume exactly once after waitForIdle", async t => {
+  for (const event of ["session_compact", "session_compact_failed"]) {
+    for (const resume of [true, false]) {
+      const h = new Host(t);
+      if (resume) {
+        await h.command("work");
+        await h.command("pause");
+      }
+      const release = holdIdle(h);
+      h.fire("session_before_compact", { ...beforeCompact, reason: "manual" });
+      const before = h.triggers.length;
+      const tools = t.mock.method(h.loop.pi, "setActiveTools");
+      await h.command(resume ? "resume" : "work");
+      assert.equal(tools.mock.callCount(), 0);
+      assert.deepEqual(h.active, ["read", "create_goal"]);
+      assert.equal(h.fire(event, { fromExtension: false, reason: "manual" }), undefined);
+      assert.equal(h.fire("context", { messages: [checkpoint] }), undefined);
+      await nextTick();
+      assert.equal(h.triggers.length, before);
+      await release();
+      await nextTick();
+      assert.equal(h.triggers.length, before + 1);
+      assert.equal(h.startMessage.details.kind, resume ? "resumed" : "active");
+      assert.ok(h.active.includes("update_goal"));
+      assert.equal(h.aborted, 0);
+    }
+  }
+});
+
+async function invalidateDeferred(h: Host, change: string) {
+  switch (change) {
+    case "pause": case "clear": return h.command(change);
+    case "replace": return h.command("--replace new");
+    case "session": h.ctx.sessionManager.getSessionId = () => "other"; break;
+    case "id": h.goal.id = "other"; break;
+    case "generation": h.state.data.goalGeneration++; break;
+    case "status": h.goal.status = "paused"; break;
+    case "wall": h.goal.wallStartedAt -= 2000; break;
+    case "tokens": h.goal.tokensUsed = 10; break;
+    default: h.fire(change);
+  }
+}
+
+test("idle dispatch rechecks the exact deferred object, session, goal, generation, status and hard limit", async t => {
+  for (const change of ["pause", "clear", "replace", "session", "id", "generation", "status", "wall", "tokens",
+    "session_before_switch", "session_before_fork", "session_shutdown"]) {
+    const h = new Host(t);
+    const release = holdIdle(h);
+    h.begin();
+    await h.command("--tokens 10 --wall 1s work");
+    await invalidateDeferred(h, change);
+    await release();
+    assert.equal(h.triggers.length, change === "replace" ? 1 : 0, change);
+    if (change === "replace") assert.match(h.startMessage.content, /new/);
+    if (change === "wall" || change === "tokens") {
+      assert.equal(h.goal.status, "budget_limited");
+      assert.equal(h.goal.budgetExceededReason, change);
+    }
+    assert.equal(h.aborted, 0);
+  }
+});
+
+test("minimal contexts without waitForIdle dispatch once after the busy turn, never inline", async t => {
+  const h = new Host(t);
+  Reflect.deleteProperty(h.ctx, "waitForIdle");
+  h.idle = false;
+  h.begin();
+  await h.command("task");
+  await nextTick();
+  assert.equal(h.triggers.length, 0);
+  h.fire("agent_settled", { aborted: false });
+  h.idle = true;
+  await nextTick();
+  assert.equal(h.triggers.length, 1);
+});
+
 function setEvidence(h: Host) {
   h.goal.lastVerifyStatus = "fail";
   h.goal.lastVerifySummary = evidence;
@@ -926,17 +1465,56 @@ async function codexWire() {
   };
 }
 
-async function compactWithGuard(h: Host, guardFirst: boolean) {
+async function retainedCancellation(h: Host, manager: import("@earendil-works/pi-coding-agent").SessionManager) {
+  await h.command("cancelled-before-transport");
+  h.idle = false;
+  const message = h.startMessage;
+  h.begin(message);
+  assert.equal(h.fire("message_end", { message }), undefined);
+  const target = manager.appendCustomMessageEntry(EVENT_TYPE, message.content, true, message.details);
+  await h.command("clear");
+  h.idle = true;
+  h.fire("agent_settled", { aborted: true });
+  manager.appendCustomMessageEntry(EVENT_TYPE, "", false, {});
+  return { target, message };
+}
+
+test("late cancellation is restored only from the selected branch, never from a different session", async t => {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const h = new Host(t);
+  const manager = SessionManager.inMemory(h.cwd);
+  h.ctx.sessionManager = manager;
+  h.loop.pi.appendEntry = (type, data) => { manager.appendCustomEntry(type, data); };
+  const { target, message } = await retainedCancellation(h, manager);
+  const cancelledLeaf = manager.getLeafId()!;
+  const context = () => h.fire("context", { messages: [message] });
+  h.fire("session_start", { reason: "reload" });
+  assert.deepEqual(context(), { messages: [] });
+  manager.branch(target);
+  h.fire("session_tree");
+  assert.equal(context(), undefined);
+  manager.branch(cancelledLeaf);
+  h.fire("session_tree");
+  assert.deepEqual(context(), { messages: [] });
+  const independent = SessionManager.inMemory(h.cwd);
+  independent.appendCustomMessageEntry(EVENT_TYPE, message.content, true, message.details);
+  h.ctx.sessionManager = independent;
+  h.fire("session_start", { reason: "resume" });
+  assert.equal(context(), undefined);
+});
+
+async function compactWithGuard(h: Host, guardFirst: boolean | null, hidden = false) {
   const { SessionManager, ExtensionRunner, createExtensionRuntime } = await import("@earendil-works/pi-coding-agent");
   const manager = SessionManager.inMemory(h.cwd);
   h.ctx.sessionManager = manager;
   h.ctx.model = codex;
   h.loop.pi.appendEntry = (kind, data) => { manager.appendCustomEntry(kind, data); };
-  await h.command("--persistent inspect files");
-  setEvidence(h);
   manager.appendMessage({ role: "system", content: "System instructions", timestamp: 1 });
   const oldId = manager.appendCompaction("same", null, 100);
   const kept = manager.appendMessage({ role: "user", content: "retained", timestamp: 2 });
+  if (hidden) await retainedCancellation(h, manager);
+  await h.command("--persistent inspect files");
+  setEvidence(h);
   manager.appendCustomEntry(GUARD, { compactionId: oldId, skills: [], documents: [] });
   const omitted = manager.appendMessage(assistant("omitted"));
   manager.appendContextEdit(omitted, null);
@@ -957,7 +1535,7 @@ async function compactWithGuard(h: Host, guardFirst: boolean) {
     ["context", [guardContext]], ["session_compact", [appendGuard]],
   ]) };
   const persistent = { path: "pi-persistent", handlers: new Map([...h.handlers].map(([name, fn]) => [name, [fn]])) };
-  const ordered = guardFirst ? [guard, persistent] : [persistent, guard];
+  const ordered = guardFirst === null ? [persistent] : guardFirst ? [guard, persistent] : [persistent, guard];
   const runner = new ExtensionRunner(ordered as ConstructorParameters<typeof ExtensionRunner>[0],
     createExtensionRuntime(), h.cwd, manager, h.ctx.modelRegistry);
   runner.onError(error => assert.fail(error.error));
@@ -965,14 +1543,25 @@ async function compactWithGuard(h: Host, guardFirst: boolean) {
   return { manager, runner };
 }
 
-test("both guard orders give one post-retained contract and exact Pi WS prefixes on overflow retry and turns 2–3", async t => {
+test("filtered retained entries do not move the post-compaction contract without a guard", async t => {
+  const h = new Host(t);
+  const { manager, runner } = await compactWithGuard(h, null, true);
+  const project = () => runner.emitContext(manager.buildSessionProjection().messages);
+  const first = await project();
+  assert.equal(first.length, 7);
+  assert.equal(first.at(-1)?.role, "custom");
+  manager.appendMessage(assistant("post-compaction answer"));
+  assert.deepEqual((await project()).slice(0, first.length), first);
+});
+
+async function checkGuardOrders(t: TestContext, hidden: boolean) {
   const { convertToLlm } = await import("@earendil-works/pi-coding-agent");
   const wire = await codexWire();
   t.mock.method(Date, "now", () => 1800000000000);
   const byOrder: string[][] = [];
   for (const guardFirst of [true, false]) {
     const h = new Host(t);
-    const { manager, runner } = await compactWithGuard(h, guardFirst);
+    const { manager, runner } = await compactWithGuard(h, guardFirst, hidden);
     const serialized: string[] = [];
     let previous: Cached | undefined;
     for (let i = 1; i <= 3; i++) {
@@ -1006,7 +1595,12 @@ test("both guard orders give one post-retained contract and exact Pi WS prefixes
     byOrder.push(serialized);
   }
   assert.deepEqual(byOrder[0], byOrder[1]);
-});
+}
+
+test("both guard orders give one post-retained contract and exact Pi WS prefixes on overflow retry and turns 2–3",
+  t => checkGuardOrders(t, false));
+test("both guard orders preserve exact Pi WS prefixes through turn 3 with retained cancelled and empty events",
+  t => checkGuardOrders(t, true));
 
 test("reload pauses, branch navigation restores only the selected branch, and new resets state", async t => {
   const h = new Host(t);
@@ -1034,6 +1628,77 @@ test("reload pauses, branch navigation restores only the selected branch, and ne
   }
 });
 
+async function lateBoundary(h: Host, type: "turn_end" | "agent_before_settle", veto: boolean, fork = false) {
+  const delayed = barrier();
+  const switching = fork ? { type: "session_before_fork", entryId: "1", position: "before" } as const
+    : { type: "session_before_switch", reason: "new" } as const;
+  const runner = await orderedRunner(h, {
+    [type]: delayed.handler, [switching.type]: () => veto ? { cancel: true } : undefined,
+  });
+  await h.command("work");
+  h.idle = false;
+  h.begin(h.startMessage);
+  h.fire("turn_start");
+  h.request();
+  const message = assistant();
+  if (type === "agent_before_settle") await h.end(message);
+  const pending = runner.emitBoundary({
+    type, outcome: "completed", message, messageEntryId: "1", turnIndex: 0, toolResults: [], toolResultEntryIds: [],
+  }, () => ({ contextMessages: [message], contextEntries: [], llmMessages: [message], pendingMessages: [], canContinue: true }));
+  await delayed.entered;
+  if (!veto) await h.command("clear");
+  const decision = await runner.emit(switching);
+  assert.equal(!!decision?.cancel, veto);
+  if (veto) {
+    assert.equal(h.loop.ownsCurrentOrPendingRun(h.goal.id), true);
+    await h.command("pause");
+  }
+  assert.equal(h.aborted, 1);
+  assert.deepEqual(h.fire("tool_call"), stoppedTool);
+  delayed.release();
+  const stale = await pending;
+  assert.equal(snapshot(stale).goal?.status, "active");
+  h.branch.push(...stale.entries);
+  const oldBranch = { getBranch: () => h.branch };
+  assert.equal(restoreFromBranch(oldBranch)?.goal?.status, "active");
+  const writes = h.branch.length;
+  h.idle = true;
+  await runner.emit({ type: "agent_settled", aborted: true });
+  assert.equal(h.branch.length, writes + 1);
+  assert.deepEqual(restoreFromBranch(oldBranch), h.state.snapshot());
+  if (veto) {
+    assert.equal(h.goal.status, "paused");
+    h.fire("turn_start");
+    assert.equal(h.branch.length, writes + 1);
+  } else {
+    await runner.emit({ type: "session_shutdown", reason: "new" });
+    assert.equal(restoreFromBranch(oldBranch)?.goal, null);
+  }
+}
+
+for (const type of ["turn_end", "agent_before_settle"] as const) {
+  test(`${type} delayed second handler: accepted and vetoed session switches reconcile one terminal snapshot`, async t => {
+    for (const veto of [false, true]) await lateBoundary(new Host(t), type, veto);
+    await lateBoundary(new Host(t), type, true, true);
+  });
+}
+
+test("turn_start and before-settle entry consume a late draft only once", async t => {
+  for (const next of ["turn_start", "agent_before_settle"]) {
+    const h = new Host(t);
+    await h.command("work");
+    const stale = await h.turn();
+    await h.command("pause");
+    h.branch.push(...stale!.entries!);
+    const writes = h.branch.length;
+    await h.fire(next, h.boundary());
+    assert.equal(h.branch.length, writes + 1);
+    assert.equal(restoreFromBranch({ getBranch: () => h.branch })?.goal?.status, "paused");
+    h.fire("agent_settled", { aborted: true });
+    assert.equal(h.branch.length, writes + 1);
+  }
+});
+
 test("streaming abort pauses once, does not charge or send a continuation", async t => {
   const h = new Host(t);
   await h.command("work");
@@ -1055,7 +1720,7 @@ test("streaming abort pauses once, does not charge or send a continuation", asyn
 
 test("quota handoff settles immediately and every cancellation path clears its external timer", async t => {
   const clears = t.mock.method(globalThis, "clearTimeout");
-  for (const action of ["input", "pause", "clear", "resume", "agent_start", "session_before_switch", "session_shutdown"]) {
+  for (const action of ["input", "pause", "clear", "resume", "agent_start", "session_before_switch", "session_before_fork", "session_shutdown"]) {
     const h = new Host(t);
     await h.command("work");
     await h.turn(assistant("", "usage_limit exceeded"), { status: 429 });
@@ -1082,6 +1747,51 @@ test("quota handoff settles immediately and every cancellation path clears its e
   }
 });
 
+test("quota wake during delayed agent_settled validates deferred triggers before transport in either pause order", async t => {
+  for (const action of ["active", "pause-first", "pause", "clear", "--replace newer"]) {
+    const h = new Host(t);
+    await h.command("retry-marker");
+    h.begin(h.startMessage);
+    await h.turn(assistant("", "rate_limit"), { status: 429 });
+    await h.settle();
+    const pause = barrier();
+    const runner = await orderedRunner(h, { agent_settled: pause.handler });
+    h.goal.nextRetryAt = Date.now() + 10;
+    const pending = runner.emit({ type: "agent_settled", aborted: false });
+    await pause.entered;
+    if (action === "pause-first") {
+      await h.command("pause");
+      await delay(30);
+    } else await until(() => h.triggers.length >= 2, "queued quota trigger");
+    const queued = h.triggers[1];
+    assert.equal(!!queued, action !== "pause-first");
+    if (action !== "active" && action !== "pause-first") await h.command(action);
+    assert.equal(h.aborted, 0, "Pi reports idle during settled handlers");
+    pause.release();
+    await pending;
+    let transports = 0;
+    if (queued) {
+      h.idle = false;
+      h.begin(queued);
+      if (!h.aborted) { h.request(); transports++; }
+      else {
+        h.fire("turn_start");
+        if (action === "--replace newer") assert.equal(h.loop.ownsCurrentOrPendingRun(h.goal.id), false);
+        const message = { ...queued, role: "custom", display: true, timestamp: 1 };
+        assert.deepEqual(h.fire("context", { messages: [message] }), { messages: [] });
+        h.fire("agent_settled", { aborted: true });
+      }
+    }
+    assert.equal(transports, action === "active" ? 1 : 0);
+    if (action === "--replace newer") {
+      assert.equal(h.goal.status, "active");
+      h.begin(h.startMessage);
+      assert.equal(h.aborted, 1);
+      assert.equal(h.loop.ownsCurrentOrPendingRun(h.goal.id), true);
+    }
+  }
+});
+
 test("quota delays increase to four intervals, stay capped, and stop after the fifth wait", async t => {
   let now = 1_800_000_000_000;
   t.mock.method(Date, "now", () => now);
@@ -1096,7 +1806,7 @@ test("quota delays increase to four intervals, stay capped, and stop after the f
     // Reach the scheduled instant without sleeping through the backoff.
     now = goal.nextRetryAt;
     h.fire("agent_settled", { aborted: false });
-    await delay(5);
+    await until(() => h.goal.status === "active", "quota backoff");
     assert.equal(h.goal.status, "active");
     assert.equal(h.goal.nextRetryAt, null);
   }
@@ -1116,7 +1826,7 @@ test("quota retry wakes an idle goal once, respects exhaustion and ignores a bus
     h.goal.nextRetryAt = Date.now();
     h.idle = idle;
     h.fire("agent_settled", { aborted: false });
-    await delay(30);
+    await until(() => !h.state.backoffTimer, "quota timer completion");
     assert.equal(h.goal.status, idle ? "active" : "usage_limited");
     assert.equal(h.sent.length, idle ? 2 : 1);
     if (!idle) continue;
@@ -1129,6 +1839,266 @@ test("quota retry wakes an idle goal once, respects exhaustion and ignores a bus
     assert.equal(exhausted?.entries?.at(-1)?.type, "custom_message");
     h.fire("agent_settled", { aborted: false });
     assert.equal(h.state.backoffTimer, undefined);
+  }
+});
+
+function slowGit(t: TestContext) {
+  const bin = mkdtempSync(path.join(os.tmpdir(), "slow-git-"));
+  const original = process.env.PATH;
+  writeFileSync(path.join(bin, "git"), "#!/bin/sh\necho $$ > git-pid\nexec sleep 30\n", { mode: 0o700 });
+  process.env.PATH = bin + path.delimiter + original;
+  t.after(() => {
+    process.env.PATH = original;
+    rmSync(bin, { recursive: true, force: true });
+  });
+}
+
+async function assertProbeGone(h: Host) {
+  const pid = Number(readFileSync(h.file("git-pid"), "utf8"));
+  assert.ok(pid > 1);
+  // execFile may reject for signal cancellation just before its child has exited.
+  for (let i = 0; i < 100; i++) {
+    try { process.kill(pid, 0); }
+    catch (error) {
+      assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+      return;
+    }
+    await delay(10);
+  }
+  assert.fail("git probe outlived cancellation");
+}
+
+test("baseline capture is cancellable before any goal, snapshot, linked mode or trigger exists", async t => {
+  slowGit(t);
+  for (const action of ["pause", "clear", "wave", "input", "agent_start", "session_before_switch", "session_before_fork", "session_tree",
+    "session_shutdown", "new goal", "--replace new goal", "generation"]) {
+    const h = new Host(t);
+    const generation = h.state.goalGeneration;
+    const pending = h.command("--persistent --verify true unfinished");
+    await waitForFile(h.file("git-pid"));
+    assert.equal(h.state.goal, null);
+    assert.equal(h.state.goalGeneration, generation);
+    assert.equal(h.state.persistent.enabled, false);
+    assert.equal(h.branch.length, 0);
+    assert.equal(h.sent.length, 0);
+    const signal = h.loop.pendingCreate!.controller.signal;
+    if (action === "generation") {
+      h.state.clear();
+      h.loop.persist(h.ctx);
+    } else if (h.handlers.has(action)) h.fire(action);
+    else await h.command(action);
+    assert.equal(signal.aborted, true, action);
+    await pending;
+    await assertProbeGone(h);
+    assert.equal(h.loop.pendingCreate, undefined);
+    assert.equal(h.aborted, 0);
+    assert.equal(h.state.persistent.enabled, false);
+    assert.equal(h.notices.length, 0);
+    const replaced = action.endsWith("new goal");
+    assert.equal(h.state.snapshot().goal?.objective, replaced ? "new goal" : undefined);
+    assert.equal(h.sent.length, replaced ? 1 : 0);
+    assert.equal(h.branch.length, replaced || action === "generation" ? 1 : 0);
+  }
+});
+
+test("a cancelled replacement baseline leaves the prior active goal and its in-flight run untouched", async t => {
+  const h = new Host(t);
+  await h.command("--persistent first");
+  h.idle = false;
+  h.begin(h.startMessage);
+  const before = h.state.snapshot();
+  slowGit(t);
+  const pending = h.command("--replace --deliverable report second");
+  await waitForFile(h.file("git-pid"));
+  h.fire("input");
+  await pending;
+  await assertProbeGone(h);
+  assert.equal(h.aborted, 0);
+  assert.deepEqual(h.state.snapshot(), before);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.branch.length, 1);
+  assert.ok(h.loop.ownsCurrentOrPendingRun(h.goal.id));
+});
+
+test("baseline capture timeout commits an incomplete goal once and starts wall accounting at commit", async t => {
+  slowGit(t);
+  for (const flag of ["--wall 1s", "--verify-timeout 1s"]) {
+    const h = new Host(t);
+    const start = Date.now();
+    await h.command(`${flag} --verify true work`);
+    assert.ok(Date.now() - start < 3000);
+    await assertProbeGone(h);
+    assert.equal(h.goal.initialWorkspaceFp, null);
+    assert.equal(h.goal.initialWorkspaceFpState, "incomplete");
+    assert.equal(h.goal.status, "active");
+    assert.ok(h.goal.wallStartedAt >= start + 900);
+    assert.equal(h.loop.pendingCreate, undefined);
+    assert.equal(h.triggers.length, 1);
+    assert.equal(h.branch.length, 1);
+  }
+});
+
+test("wall-limited mechanical and prose git probes preserve an existing streak even when input arrives", async t => {
+  const cases = [new Host(t), new Host(t)];
+  await cases[0].command("--wall 1s --verify 'touch ran' work");
+  await cases[1].command("--wall 1s work");
+  slowGit(t);
+  for (const h of cases) {
+    h.goal.noProgressStreak = 2;
+    h.goal.wallStartedAt = Date.now() - 600;
+    await h.turn();
+    const start = Date.now();
+    const pending = h.settle();
+    await waitForFile(h.file("git-pid"));
+    h.pending = true;
+    const decision = await pending;
+    assert.ok(Date.now() - start < 2500);
+    await assertProbeGone(h);
+    assert.equal(decision?.continue, false);
+    assert.equal(snapshot(decision).goal?.budgetExceededReason, "wall");
+    assert.equal(h.goal.status, "budget_limited");
+    assert.equal(h.goal.noProgressStreak, 2);
+    assert.equal(h.goal.verifiedCompleteGen, null);
+    assert.equal(h.goal.lastVerifyStatus, null);
+    assert.equal(h.goal.lastVerifySummary, null);
+    assert.equal(existsSync(h.file("ran")), false);
+  }
+});
+
+test("wall expiry between a complete audit and afterAudit outranks completion", async t => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const h = new Host(t);
+  await h.command("--wall 1s work");
+  assert.equal((await h.update()).isError, false);
+  await h.turn();
+  let checks = 0;
+  h.ctx.hasPendingMessages = () => {
+    // The second queue check is after the audit resolved, just before the final decision.
+    if (++checks === 2) now += 1000;
+    return false;
+  };
+  const decision = await h.settle();
+  assert.equal(checks, 2);
+  assert.equal(snapshot(decision).goal?.status, "budget_limited");
+  assert.equal(h.goal.budgetExceededReason, "wall");
+  assert.equal(h.goal.completedAt, null);
+});
+
+test("update_goal refuses exhausted wall and tokens before spawning, including prose goals", async t => {
+  for (const verifier of ["", "--verify 'touch ran'"]) {
+    for (const limit of ["wall", "tokens"]) {
+      const h = new Host(t);
+      await h.command(`--tokens 10 --wall 1s ${verifier} task`);
+      if (limit === "wall") h.goal.wallStartedAt -= 1100;
+      else h.goal.tokensUsed = 10;
+      const before = h.state.snapshot();
+      const result = await h.update();
+      assert.equal(result.isError, true);
+      assert.match(JSON.stringify(result.content), /budget/);
+      assert.equal(existsSync(h.file("ran")), false);
+      assert.deepEqual(h.state.snapshot(), before);
+    }
+  }
+});
+
+test("wall expiry inside update_goal or settlement kills the shell without recording a failure or a pass", async t => {
+  for (const update of [true, false]) {
+    const h = new Host(t);
+    await h.command("--wall 1s --verify 'echo $$ > pid; exec sleep 30' work");
+    h.goal.noProgressStreak = 2;
+    h.goal.wallStartedAt = Date.now() - 550;
+    await h.turn();
+    const start = Date.now();
+    if (update) assert.equal((await h.update()).isError, true);
+    const result = await h.settle();
+    assert.ok(Date.now() - start < 3000);
+    const pid = Number(readFileSync(h.file("pid"), "utf8"));
+    assert.ok(pid > 1);
+    assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
+    assert.equal(snapshot(result).goal?.budgetExceededReason, "wall");
+    assert.equal(h.goal.noProgressStreak, 2);
+    assert.equal(h.goal.lastVerifyExitCode, null);
+    assert.equal(h.goal.lastVerifyStatus, null);
+    assert.equal(h.goal.verifiedCompleteGen, null);
+    assert.equal(h.goal.falseDoneIntercepts, 0);
+  }
+});
+
+test("a late successful verifier result cannot mark completion after wall expiry", async t => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  for (const tool of [false, true]) {
+    const h = new Host(t);
+    await h.command("--wall 1s --verify 'touch done' work");
+    await h.turn();
+    const operation = h.loop.operation.bind(h.loop);
+    h.loop.operation = async (run, signal) => {
+      const result = await operation(run, signal);
+      now += 1000;
+      return result;
+    };
+    if (tool) assert.equal((await h.update()).isError, true);
+    assert.equal(snapshot(await h.settle()).goal?.budgetExceededReason, "wall");
+    assert.equal(existsSync(h.file("done")), true);
+    assert.equal(h.goal.lastVerifyStatus, null);
+    assert.equal(h.goal.lastVerifySummary, null);
+    assert.equal(h.goal.verifiedCompleteGen, null);
+    assert.equal(h.goal.falseDoneIntercepts, 0);
+  }
+});
+
+test("prose verification timeout without wall exhaustion reports the interruption as a blocker", async t => {
+  const h = new Host(t);
+  slowGit(t);
+  await h.command("--verify-timeout 1s --wall 30s work");
+  assert.equal(existsSync(h.file("git-pid")), false, "prose creation must not probe git");
+  await h.turn();
+  assert.equal(snapshot(await h.settle()).goal?.status, "blocked");
+  assert.match(h.goal.blocker!, /Verification timed out/);
+  assert.equal(h.goal.budgetExceededReason, null);
+  await assertProbeGone(h);
+});
+
+test("verify timeout remains a mechanical failure, not a wall limit", async t => {
+  const h = new Host(t);
+  await h.command("--wall 20s --verify-timeout 1s --verify 'exec sleep 30' task");
+  await h.turn();
+  assert.equal((await h.settle())?.continue, true);
+  assert.equal(h.goal.status, "active");
+  assert.equal(h.goal.lastVerifyExitCode, 124);
+  assert.match(h.goal.lastVerifySummary!, /Verification timed out/);
+  assert.equal(h.goal.noProgressStreak, 1);
+  assert.equal(h.goal.budgetExceededReason, null);
+});
+
+test("pause, clear and replace cancel live checks without charging a failed attempt", async t => {
+  for (const action of ["pause", "clear", "--replace next"]) {
+    for (const useTool of [false, true]) {
+      const h = new Host(t);
+      await h.command("--wall 20s --verify 'echo $$ > pid; sleep 30' task");
+      const release = holdIdle(h);
+      h.begin(h.startMessage);
+      await h.turn();
+      const previous = h.goal;
+      previous.noProgressStreak = 2;
+      const pending = useTool ? h.update() : h.settle();
+      await waitForFile(h.file("pid"));
+      await h.command(action);
+      const result = await pending;
+      if (useTool) assert.equal((result as AgentToolResult<unknown>).isError, true);
+      else assert.equal(result, undefined);
+      const pid = Number(readFileSync(h.file("pid"), "utf8"));
+      assert.ok(pid > 1);
+      assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
+      assert.equal(previous.noProgressStreak, 2);
+      assert.equal(previous.verifiedCompleteGen, null);
+      assert.equal(previous.falseDoneIntercepts, 0);
+      assert.equal(h.aborted, 1);
+      h.fire("agent_settled", { aborted: true });
+      await release();
+      assert.equal(h.triggers.length, action === "--replace next" ? 2 : 1);
+    }
   }
 });
 
@@ -1199,6 +2169,137 @@ test("update_goal rejects false completion and the mechanical breaker accounts o
   await h.command("resume");
   assert.equal(h.goal.noProgressStreak, 0);
   assert.equal(h.goal.status, "active");
+});
+
+test("unchanged passing checks never auto-complete and count repeated or empty responses only once", async t => {
+  for (const text of ["unchanged", ""]) {
+    const h = new Host(t);
+    await h.command("--verify true work");
+    for (let streak = text ? 0 : 1; streak <= 3; streak++) {
+      await h.turn(assistant(text));
+      const decision = await h.settle();
+      assert.equal(h.goal.status, streak < 3 ? "active" : "blocked");
+      assert.equal(decision?.continue, streak < 3);
+      assert.equal(h.goal.noProgressStreak, streak);
+      assert.equal(h.goal.lastVerifyStatus, null);
+      assert.equal(h.goal.verifiedCompleteGen, null);
+      assert.equal(h.goal.lastVerifyExitCode, 0);
+      assert.match(h.goal.lastVerifySummary!, /no workspace or deliverable change.*update_goal/i);
+      assert.equal(await h.settle(), undefined);
+      assert.equal(h.goal.noProgressStreak, streak);
+    }
+  }
+});
+
+test("all four goal shapes capture a combined baseline only for mechanical checks and permit explicit completion", async t => {
+  for (const flags of ["", "--verify true", "--deliverable report", "--verify true --deliverable report"]) {
+    const h = new Host(t);
+    writeFileSync(h.file("report"), "existing");
+    await h.command(`${flags} task`);
+    const expected = flags ? (await computeWorkspaceFingerprint(h.cwd, h.goal.deliverables)).fp : null;
+    assert.equal(h.goal.initialWorkspaceFpState, flags ? "captured" : "legacy");
+    assert.equal(h.goal.initialWorkspaceFp, expected);
+    assert.deepEqual(restoreFromBranch({ getBranch: () => h.branch }), h.state.snapshot());
+    await h.turn();
+    assert.equal((await h.settle())?.continue, true);
+    assert.equal(h.goal.status, "active");
+    assert.equal(h.goal.lastVerifyStatus, null);
+    assert.equal((await h.update()).isError, false);
+    assert.equal(h.goal.verifiedCompleteGen, h.state.goalGeneration);
+    await h.turn();
+    assert.equal(snapshot(await h.settle()).goal?.status, "complete");
+  }
+});
+
+test("new, modified and unchanged gitignored deliverables use a single combined fingerprint", async t => {
+  for (const change of ["new", "modified", "unchanged", "other"]) {
+    const h = new Host(t);
+    execFileSync("git", ["init", "--quiet"], { cwd: h.cwd });
+    writeFileSync(h.file(".gitignore"), "report\n");
+    if (change !== "new") writeFileSync(h.file("report"), "old");
+    await h.command("--deliverable report task");
+    const before = h.goal.initialWorkspaceFp;
+    if (change === "other") writeFileSync(h.file("source"), "changed");
+    else if (change !== "unchanged") writeFileSync(h.file("report"), "new");
+    await h.turn();
+    const result = await h.settle();
+    assert.equal(snapshot(result).goal?.status, change === "unchanged" ? "active" : "complete", change);
+    assert.equal(result?.continue, change === "unchanged");
+    assert.equal(h.goal.initialWorkspaceFp, before);
+  }
+});
+
+test("changes observed only before or only after a command both prove work", async t => {
+  for (const command of ["rm done", "touch done"]) {
+    const h = new Host(t);
+    await h.command(`--verify '${command}' task`);
+    if (command === "rm done") writeFileSync(h.file("done"), "new");
+    await h.turn();
+    assert.equal(snapshot(await h.settle()).goal?.status, "complete");
+    assert.equal(h.goal.lastVerifyStatus, "pass");
+  }
+});
+
+test("over 10 MiB or incomplete check observations prevent silent success but not verified explicit completion", async t => {
+  for (const initial of [true, false]) {
+    const h = new Host(t);
+    const huge = () => {
+      writeFileSync(h.file("huge"), "");
+      truncateSync(h.file("huge"), 10 * 1024 * 1024 + 1);
+    };
+    if (initial) huge();
+    await h.command("--verify true task");
+    assert.equal(h.goal.initialWorkspaceFpState, initial ? "incomplete" : "captured");
+    if (initial) rmSync(h.file("huge"));
+    else huge();
+    writeFileSync(h.file("work"), "change");
+    await h.turn();
+    assert.equal((await h.settle())?.continue, true);
+    assert.equal(h.goal.lastVerifyStatus, null);
+    assert.equal((await h.update()).isError, false);
+    await h.turn();
+    assert.equal(snapshot(await h.settle()).goal?.status, "complete");
+  }
+});
+
+test("the original baseline survives resume, wave rotation, native compaction and tree restore", async t => {
+  const h = new Host(t);
+  await h.command("--wave-turns 1 --verify true task");
+  const baseline = h.goal.initialWorkspaceFp;
+  assert.ok(baseline);
+  writeFileSync(h.file("changed"), "new");
+  await h.command("pause");
+  await h.command("resume");
+  const wave = waveDraft(await h.turn(toolRequest(), { tools: 1 }));
+  assert.ok(wave);
+  assert.equal(restoreFromBranch({ getBranch: () => [wave] })?.goal?.initialWorkspaceFp, baseline);
+  h.fire("session_compact", { fromExtension: false });
+  h.fire("session_tree");
+  assert.equal(h.goal.initialWorkspaceFp, baseline);
+  assert.equal(h.goal.initialWorkspaceFpState, "captured");
+  await h.turn();
+  assert.equal(snapshot(await h.settle()).goal?.status, "complete");
+});
+
+test("legacy 1.0.2 and 1.1.0 snapshots retain zero-edit mechanical completion", async t => {
+  for (const older of [true, false]) {
+    const h = new Host(t);
+    await h.command("--verify true task");
+    const saved = h.state.snapshot();
+    Reflect.deleteProperty(saved.goal!, "initialWorkspaceFp");
+    Reflect.deleteProperty(saved.goal!, "initialWorkspaceFpState");
+    if (older) {
+      delete saved.goal!.recentMaskedLogs;
+      saved.goal!.maxTurnsPerWave = 15;
+      saved.goal!.waveContextPct = 75;
+    }
+    h.branch = [{ type: "custom", customType: STATE_TYPE, data: saved }];
+    h.fire("session_tree");
+    assert.equal(h.goal.initialWorkspaceFpState, "legacy");
+    assert.equal(h.goal.initialWorkspaceFp, null);
+    await h.turn();
+    assert.equal(snapshot(await h.settle()).goal?.status, "complete");
+  }
 });
 
 test("completion gate reuses an unchanged pass and rechecks changed workspace bytes", async t => {

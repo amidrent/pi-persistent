@@ -33,7 +33,7 @@ export interface Limits {
   waveContextPct?: WaveContext;
 }
 
-interface GoalConfig extends VerificationConfig, Limits {
+export interface GoalConfig extends VerificationConfig, Limits {
   maxTurnsPerWave: number;
   waveContextPct: WaveContext;
   maxNoProgress: number;
@@ -44,6 +44,10 @@ interface GoalConfig extends VerificationConfig, Limits {
 
 export type GoalStatus = "active" | "paused" | "budget_limited" | "usage_limited" | "blocked" | "complete";
 export type BudgetReason = "tokens" | "wall" | "max_waves";
+
+export type InitialBaseline =
+  | { state: "captured"; fp: string }
+  | { state: "incomplete" | "legacy"; fp: null };
 
 export interface GoalState extends GoalConfig {
   id: string;
@@ -70,6 +74,8 @@ export interface GoalState extends GoalConfig {
   nextRetryAt: number | null;
   noProgressStreak: number;
   falseDoneIntercepts: number;
+  initialWorkspaceFp: string | null;
+  initialWorkspaceFpState: InitialBaseline["state"];
   lastWorkspaceFp: string | null;
   lastWorkspaceFpComplete: boolean;
   lastErrorHash: string | null;

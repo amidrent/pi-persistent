@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { createRequire } from "node:module";
@@ -18,7 +18,8 @@ const gte: (version: string, minimum: string) => boolean = createRequire(cli)("s
 const candidate = ["--no-extensions", "-e", path.resolve("extensions/pi-persistent/index.ts")];
 const physical = "gpt-6.3-astra";
 const virtual = physical + "-persistent";
-type Plan = "text" | "hold" | "reject" | "other-error" | "complete" | "read" | "quota";
+type ToolPlan = { name: "bash" | "read" | "codemode" | "create_goal" | "update_goal"; input: Json };
+type Plan = "text" | "hold" | "reject" | "other-error" | "complete" | "read" | "read-log" | "quota" | ToolPlan;
 type Json = Record<string, unknown>;
 interface Body {
   model: string;
@@ -27,11 +28,20 @@ interface Body {
   reasoning?: Json;
 }
 
-function streamResult(response: ServerResponse, plan: Plan, number: number) {
+function lastOutput(request: Body): string {
+  const output = request.input.filter(item => item.type === "function_call_output").at(-1)?.output;
+  return typeof output === "string" ? output : "";
+}
+
+function bash(command: string): ToolPlan {
+  return { name: "bash", input: { command } };
+}
+
+function streamResult(response: ServerResponse, plan: "text" | ToolPlan, number: number) {
   const item = plan !== "text"
-    ? { type: "function_call", name: plan === "read" ? "read" : "update_goal",
+    ? { type: "function_call", name: plan.name,
       id: `fc_${number}`, call_id: `call_${number}`, status: "completed",
-      arguments: JSON.stringify(plan === "read" ? { path: "evidence.txt" } : { status: "complete" }) }
+      arguments: JSON.stringify(plan.input) }
     : { type: "message", id: `msg_${number}`, role: "assistant", status: "completed",
       content: [{ type: "output_text", text: "Local result", annotations: [] }] };
   const result = {
@@ -52,6 +62,7 @@ function streamResult(response: ServerResponse, plan: Plan, number: number) {
 class LocalResponses {
   requests: Body[] = [];
   plans: Plan[] = [];
+  private held?: ServerResponse;
   readonly server = createServer((req, res) => this.accept(req, res));
 
   private accept(req: IncomingMessage, res: ServerResponse) {
@@ -69,18 +80,34 @@ class LocalResponses {
   }
 
   private respond(res: ServerResponse, plan?: Plan) {
-    if (plan === "hold") return;
+    if (plan === "hold") {
+      this.held = res;
+      return;
+    }
     if (plan === "quota") {
       res.writeHead(429, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { code: "rate_limit", message: "Rate limit exceeded" } }));
       return;
     }
-    if (plan === "text" || plan === "complete" || plan === "read") return streamResult(res, plan, this.requests.length);
+    const n = this.requests.length;
+    if (plan === "read-log") {
+      const log = /Full log at (.+) …/.exec(lastOutput(this.requests[n - 1]));
+      return streamResult(res, { name: "read", input: { path: log?.[1] ?? "missing-log" } }, n);
+    }
+    if (plan === "read") return streamResult(res, { name: "read", input: { path: "evidence.txt" } }, n);
+    if (plan === "complete") return streamResult(res, { name: "update_goal", input: { status: "complete" } }, n);
+    if (plan === "text" || typeof plan === "object") return streamResult(res, plan, n);
     const value = plan === "reject" ? "disabled" : "medium";
     const error = { code: "invalid_value", param: "reasoning.effort",
       message: `Invalid value: '${value}' for reasoning.effort` };
     res.writeHead(400, { "content-type": "application/json" });
     res.end(JSON.stringify({ error }));
+  }
+
+  release() {
+    assert.ok(this.held);
+    streamResult(this.held, "text", this.requests.length);
+    this.held = undefined;
   }
 
   async start() {
@@ -151,6 +178,25 @@ class Rpc {
 
   get settlements() { return this.events.filter(e => e.type === "agent_settled"); }
 
+  get starts() {
+    // RPC unsubscribes before teardown; observe starts even after stdout events stop.
+    return readFileSync(path.join(path.dirname(this.cwd), "starts"), "utf8").trim().split("\n");
+  }
+
+  async entries() {
+    const { entries } = await this.call("get_entries");
+    assert.ok(Array.isArray(entries));
+    return entries.filter(isRecord);
+  }
+
+  async waitForBarrier(name: string) {
+    await this.until(() => this.events.some(e => e.method === "notify" && e.message === `${name} held`), name);
+  }
+
+  releaseBarrier(name: string) {
+    writeFileSync(path.join(this.cwd, `release-${name}`), "ok");
+  }
+
   get state(): PersistedSnapshot {
     const entry = this.events.map(e => e.entry).filter(isRecord)
       .filter(e => e.type === "custom" && e.customType === "pi-persistent").at(-1);
@@ -169,15 +215,16 @@ class Rpc {
     return this.local.requests.slice(first);
   }
 
-  async close() {
+  async close(signal?: "SIGTERM" | "SIGHUP") {
     if (this.closed) return;
-    this.child.stdin.end();
+    if (signal) assert.ok(this.child.kill(signal));
+    else this.child.stdin.end();
     try {
       await this.until(() => this.closed, "orderly shutdown", 15_000);
     } finally {
       if (!this.closed) this.child.kill("SIGKILL");
     }
-    assert.equal(this.child.exitCode, 0);
+    assert.equal(this.child.exitCode, signal === "SIGTERM" ? 143 : signal === "SIGHUP" ? 129 : 0);
   }
 
   checkClean() {
@@ -254,7 +301,44 @@ test("Pi --list-models rejects an invalid sibling model and shows stock limits o
   assertCatalog(stdout, "openai", ["272K", "128K", "yes"]);
 });
 
-async function fixture(t: TestContext, direct = false) {
+type Observer = "start" | "settled" | "context" | "lifecycle";
+
+function observer(root: string, point: Observer) {
+  const file = path.join(root, "observer.ts");
+  // A second real extension: no Pi internals patched, and all wait points are bounded.
+  writeFileSync(file, `
+    import { appendFileSync, existsSync } from "node:fs";
+    import { setTimeout as delay } from "node:timers/promises";
+    export default function (pi) {
+      const point = ${JSON.stringify(point)};
+      async function hold(name, ctx) {
+        const release = "release-" + name;
+        if (point !== name || existsSync(release)) return;
+        ctx.ui.notify(name + " held", "info");
+        const until = Date.now() + 10000;
+        while (!existsSync(release) && Date.now() < until) await delay(10);
+        if (!existsSync(release)) throw new Error("unreleased barrier: " + name);
+      }
+      pi.on("before_agent_start", (event, ctx) => {
+        const custom = event.messageType === "custom" && event.message.customType === "pi-persistent-event";
+        const kind = custom ? event.message.details.kind : event.messageType;
+        appendFileSync(${JSON.stringify(path.join(root, "starts"))}, kind + "\\n");
+        if (custom) return hold("start", ctx);
+      });
+      pi.on("context", (_event, ctx) => hold("context", ctx));
+      pi.on("agent_settled", (_event, ctx) => hold("settled", ctx));
+      if (point === "context") {
+        pi.registerCommand("reload", { handler: async (_, ctx) => { await ctx.reload(); } });
+        pi.registerCommand("restore-branch", { handler: async (id, ctx) => { await ctx.navigateTree(id); } });
+        pi.on("session_start", (event, ctx) => ctx.ui.notify("started: " + event.reason, "info"));
+        pi.on("session_tree", (_event, ctx) => ctx.ui.notify("branch restored", "info"));
+      }
+    }
+  `);
+  return file;
+}
+
+async function fixture(t: TestContext, direct = false, extra?: Observer | "codemode") {
   const { root, profile, cwd, env, run } = sandbox();
   const local = new LocalResponses();
   let rpc: Rpc | undefined;
@@ -274,7 +358,9 @@ async function fixture(t: TestContext, direct = false) {
       { ...base, modelOverrides: { [physical]: { contextWindow: 1000000 } } },
       { ...base, models: [{ id: physical, type: "text", contextWindow: 1000000 }] },
     ));
-    rpc = new Rpc(cwd, env, local, candidate);
+    if (extra) writeFileSync(path.join(profile, "settings.json"), JSON.stringify({ retry: { enabled: false } }));
+    const args = extra && extra !== "codemode" ? [...candidate, "-e", observer(root, extra)] : candidate;
+    rpc = new Rpc(cwd, env, local, args);
     return rpc;
   }
   const models = [{ id: physical, reasoning: true, contextWindow: 128000,
@@ -292,7 +378,7 @@ async function fixture(t: TestContext, direct = false) {
   }
   const installed = await run("install", pkg);
   assert.equal(installed.stderr.trim(), "");
-  rpc = new Rpc(cwd, env, local);
+  rpc = new Rpc(cwd, env, local, extra === "codemode" ? ["--tools", "+codemode"] : []);
   return rpc;
 }
 
@@ -359,7 +445,7 @@ test("installed Pi RPC package loads cleanly, exposes both virtual models and di
   assert.equal(rpc.settlements[0].aborted, true);
   assert.equal(rpc.state.goal?.status, "paused");
   assert.equal(rpc.local.requests.length, 1);
-  const requests = await rpc.run("/goal --replace --verify true updated", ["text"]);
+  const requests = await rpc.run("/goal --replace --verify 'touch updated' updated", ["text"]);
   assert.equal(requests.length, 1);
   assert.equal(rpc.state.goal?.objective, "updated");
   assert.equal(rpc.state.goal?.status, "complete");
@@ -390,7 +476,7 @@ test("Pi RPC sends a single experimental replacement on HTTP 400 and keeps conti
   assert.doesNotMatch(JSON.stringify(messages), /<persistent_mode>/);
   await rpc.command("/persist off");
   await rpc.command("/persist wire auto");
-  const goal = await rpc.run("/goal --persistent --verify true check", ["reject", "text"]);
+  const goal = await rpc.run("/goal --persistent --verify 'touch checked' check", ["reject", "text"]);
   assert.equal(goal.length, 2);
   assert.equal(rpc.state.goal?.status, "complete");
   assert.equal(rpc.state.persistent.enabled, false);
@@ -413,7 +499,7 @@ test("raw RPC abort reaches update_goal's native signal and reaps its verificati
   const pidFile = path.join(rpc.cwd, "verifier");
   rpc.local.plans.push("complete");
   await rpc.command("/goal --verify 'echo $$ > verifier; sleep 30' check");
-  await rpc.until(() => existsSync(pidFile) && readFileSync(pidFile).length > 0, "update_goal verification");
+  await rpc.until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").includes("\n"), "update_goal verification");
   const pid = Number(readFileSync(pidFile, "utf8"));
   assert.ok(pid > 1);
   await rpc.call("abort");
@@ -429,7 +515,7 @@ test("RPC stdin EOF cancels natural-yield verification before Pi waits for idle"
   const pidFile = path.join(rpc.cwd, "verifier");
   rpc.local.plans.push("text");
   await rpc.command("/goal --verify 'trap \"\" TERM; echo $$ > verifier; sleep 10' check");
-  await rpc.until(() => existsSync(pidFile) && readFileSync(pidFile).length > 0, "natural verification");
+  await rpc.until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").includes("\n"), "natural verification");
   const pid = Number(readFileSync(pidFile, "utf8"));
   assert.ok(pid > 1);
   const start = performance.now();
@@ -481,7 +567,7 @@ test("an owned virtual RPC model uses its physical route through the bounded ret
 
 test("RPC 429 settles, retries from idle, and respects pause during the next wait", async t => {
   const rpc = await fixture(t);
-  const rateLimited = await rpc.run("/goal --quota-backoff 1s --verify true first", ["quota"]);
+  const rateLimited = await rpc.run("/goal --quota-backoff 1s --verify 'touch done' first", ["quota"]);
   assert.equal(rateLimited.length, 1);
   assert.equal(rpc.state.goal?.status, "usage_limited");
   assert.equal(rpc.state.goal?.quotaWaits, 1);
@@ -501,12 +587,12 @@ test("RPC 429 settles, retries from idle, and respects pause during the next wai
   assert.equal(rpc.settlements.length, 3);
 });
 
-test("RPC masks a real read observation and intercepts a false update_goal completion", async t => {
+test("RPC masks a real bash observation and intercepts a false update_goal completion", async t => {
   const rpc = await fixture(t);
-  const file = "sample head " + "x".repeat(8000) + " sample tail";
+  const file = "sample head " + "x".repeat(9000) + " sample tail";
   writeFileSync(path.join(rpc.cwd, "evidence.txt"), file);
   const requests = await rpc.run("/goal --mask-bytes 512 --no-progress 1 --verify false audit",
-    ["read", "complete", "text"]);
+    [bash("head -c 10000 evidence.txt"), "complete", "text"]);
   assert.equal(requests.length, 3);
   const observation = requests[1].input.find(item => item.type === "function_call_output");
   assert.ok(observation && typeof observation.output === "string");
@@ -517,8 +603,294 @@ test("RPC masks a real read observation and intercepts a false update_goal compl
   assert.equal(readFileSync(log[1], "utf8"), file);
   assert.match(JSON.stringify(requests[2].input), /Completion rejected/);
   assert.equal(rpc.state.goal?.maskedToolOutputs, 1);
-  assert.deepEqual(rpc.state.goal?.recentMaskedLogs, [{ tool: "read", path: log[1], savedBytes: rpc.state.goal?.maskedBytesSaved }]);
+  assert.deepEqual(rpc.state.goal?.recentMaskedLogs, [{ tool: "bash", path: log[1], savedBytes: rpc.state.goal?.maskedBytesSaved }]);
   assert.equal(rpc.state.goal?.falseDoneIntercepts, 1);
   assert.equal(rpc.state.goal?.noProgressStreak, 1);
   assert.equal(rpc.state.goal?.status, "blocked");
 });
+
+function toolEnds(rpc: Rpc, name: string) {
+  return rpc.events.filter(event => event.type === "tool_execution_end" && event.toolName === name);
+}
+
+function shellResult(event: Json, output: string, exitCode: number) {
+  assert.equal(event.isError, exitCode !== 0);
+  assert.ok(isRecord(event.result));
+  const result = event.result.structuredContent;
+  assert.ok(isRecord(result));
+  const elapsed = result.wall_time_seconds;
+  assert.ok(typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0);
+  const fields = { truncated: false, exit_code: exitCode, wall_time_seconds: elapsed };
+  assert.deepEqual(result, { output, ...fields });
+  return fields;
+}
+
+test("Pi RPC preserves bash structuredContent and reads the full saved log and workspace file without another mask", async t => {
+  const rpc = await fixture(t);
+  const output = "0".repeat(9000);
+  const file = "text".repeat(2500);
+  writeFileSync(path.join(rpc.cwd, "evidence.txt"), file);
+  const requests = await rpc.run("/goal --mask-bytes 512 --verify 'touch done' audit",
+    [bash("printf '%09000d' 0"), "read-log", "read", "text"]);
+  assert.equal(requests.length, 4);
+  const shells = toolEnds(rpc, "bash");
+  assert.equal(shells.length, 1);
+  assert.equal(shells[0].parentToolCallId, undefined);
+  shellResult(shells[0], output, 0);
+  const masked = lastOutput(requests[1]);
+  assert.ok(Buffer.byteLength(masked) <= 512);
+  const log = /Full log at (.+) …/.exec(masked);
+  assert.ok(log);
+  assert.ok(isRecord(shells[0].result));
+  assert.deepEqual(shells[0].result.content, [{ type: "text", text: masked }]);
+  assert.equal(path.dirname(path.dirname(log[1])), path.join(path.dirname(rpc.cwd), "pi-persistent-logs"));
+  assert.equal(readFileSync(log[1], "utf8"), output);
+  assert.deepEqual(readdirSync(path.dirname(log[1])), [path.basename(log[1])]);
+  assert.equal(lastOutput(requests[2]), output);
+  assert.equal(lastOutput(requests[3]), file);
+  const reads = toolEnds(rpc, "read");
+  assert.equal(reads.length, 2);
+  for (const [index, text] of [output, file].entries()) {
+    const { result, isError } = reads[index];
+    assert.equal(isError, false);
+    assert.ok(isRecord(result));
+    assert.equal(result.structuredContent, text);
+    assert.deepEqual(result.content, [{ type: "text", text }]);
+  }
+  const savedBytes = Buffer.byteLength(output) - Buffer.byteLength(masked);
+  assert.equal(rpc.state.goal?.maskedToolOutputs, 1);
+  assert.equal(rpc.state.goal?.maskedBytesSaved, savedBytes);
+  assert.deepEqual(rpc.state.goal?.recentMaskedLogs, [{ tool: "bash", path: log[1], savedBytes }]);
+  assert.equal(rpc.state.goal?.status, "complete");
+});
+
+const nested: ToolPlan = { name: "codemode", input: { code: `
+  const results = [];
+  for (const code of [0, 7]) {
+    const { output, ...fields } = await tools.bash({ command: "printf '%09000d' 0; exit " + code });
+    if (output !== "0".repeat(9000)) throw new Error("nested output changed");
+    results.push(fields);
+  }
+  return results;
+` } };
+
+async function nestedRun(rpc: Rpc, prompt: string) {
+  const before = toolEnds(rpc, "bash").length;
+  const requests = await rpc.run(prompt, [nested, "text"]);
+  assert.equal(requests.length, 2);
+  assert.ok(requests[0].tools?.some(tool => tool.name === "codemode"));
+  const parent = toolEnds(rpc, "codemode").at(-1);
+  assert.ok(parent && typeof parent.toolCallId === "string");
+  assert.equal(parent.isError, false, lastOutput(requests[1]));
+  const children = toolEnds(rpc, "bash").slice(before);
+  assert.equal(children.length, 2);
+  const fields = children.map((event, index) => {
+    assert.equal(event.parentToolCallId, parent.toolCallId);
+    assert.ok(String(event.toolCallId).startsWith(`${parent.toolCallId}/`));
+    const output = "0".repeat(9000);
+    const result = shellResult(event, output, index ? 7 : 0);
+    assert.ok(isRecord(event.result));
+    const text = index ? `${output}\n\nCommand exited with code 7` : output;
+    assert.deepEqual(event.result.content, [{ type: "text", text }]);
+    return result;
+  });
+  // The sandbox checked every output byte. Its other fields must match the actual event, including timing.
+  const observation = lastOutput(requests[1]);
+  assert.match(observation, /Script completed/);
+  assert.deepEqual(JSON.parse(observation.slice(observation.indexOf("["))), fields);
+  return fields.map(({ exit_code, truncated }) => ({ exit_code, truncated }));
+}
+
+test("Pi RPC codemode receives intact nested bash success and nonzero results with and without a goal", async t => {
+  const rpc = await fixture(t, false, "codemode");
+  const ordinary = await nestedRun(rpc, "ordinary script");
+  const active = await nestedRun(rpc, "/goal --mask-bytes 512 --verify 'touch done' nested script");
+  assert.deepEqual(active, ordinary);
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.equal(rpc.state.goal?.maskedToolOutputs, 0);
+  assert.equal(rpc.state.goal?.maskedBytesSaved, 0);
+  assert.deepEqual(rpc.state.goal?.recentMaskedLogs, []);
+  assert.equal(existsSync(path.join(path.dirname(rpc.cwd), "pi-persistent-logs")), false);
+});
+
+function assertStopped(rpc: Rpc, action: "pause" | "clear") {
+  assert.equal(rpc.settlements.length, 1);
+  assert.equal(rpc.settlements[0].aborted, true);
+  if (action === "pause") assert.equal(rpc.state.goal?.status, "paused");
+  else assert.equal(rpc.state.goal, null);
+}
+
+async function ordinaryAfterStop(rpc: Rpc) {
+  writeFileSync(path.join(rpc.cwd, "evidence.txt"), "independent read");
+  const requests = await rpc.run("independent prompt", ["read", "text"]);
+  assert.equal(requests.length, 2);
+  // Stock Astra declares tools inside input; the local catalog fixture uses top-level tools.
+  const additional = requests[0].input.flatMap(item =>
+    item.type === "additional_tools" && Array.isArray(item.tools) ? item.tools.filter(isRecord) : []);
+  const tools = [...(requests[0].tools ?? []), ...additional];
+  assert.deepEqual(goalTools({ ...requests[0], tools }), ["create_goal"]);
+  assert.equal(lastOutput(requests[1]), "independent read");
+  assert.equal(rpc.settlements.length, 2);
+  assert.equal(rpc.settlements[1].aborted, false);
+  return requests;
+}
+
+for (const action of ["pause", "clear"] as const) {
+  test(`Pi RPC /goal ${action} interrupts a running bash sleep and restores ordinary tools`, async t => {
+    const rpc = await fixture(t);
+    const pidFile = path.join(rpc.cwd, "shell-pid");
+    rpc.local.plans.push(bash("echo $$ > shell-pid; exec sleep 30"));
+    await rpc.command("/goal busy");
+    await rpc.until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").includes("\n"), "running bash");
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    assert.ok(pid > 1);
+    assert.equal(toolEnds(rpc, "bash").length, 0);
+    await rpc.command(`/goal ${action}`);
+    await rpc.until(() => rpc.settlements.length > 0, "aborted settlement", 5000);
+    assertStopped(rpc, action);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    assert.equal(rpc.local.requests.length, 1);
+    assert.equal(toolEnds(rpc, "bash")[0].isError, true);
+    const state = rpc.state;
+    await ordinaryAfterStop(rpc);
+    assert.deepEqual(rpc.state, state);
+    assert.equal(rpc.local.requests.length, 3);
+  });
+
+  test(`Pi RPC /goal ${action} before transport removes the cancelled contract from the next provider payload`, async t => {
+    const rpc = await fixture(t, true, "start");
+    const marker = `cancelled-${action}-unique-marker`;
+    await rpc.command(`/goal ${marker}`);
+    await rpc.waitForBarrier("start");
+    assert.equal(rpc.state.goal?.objective, marker);
+    assert.equal(rpc.events.some(e => e.type === "agent_start"), false);
+    await rpc.command(`/goal ${action}`);
+    rpc.releaseBarrier("start");
+    await rpc.until(() => rpc.settlements.length > 0, "cancelled start settlement", 5000);
+    assertStopped(rpc, action);
+    assert.equal(rpc.local.requests.length, 0);
+    const requests = await ordinaryAfterStop(rpc);
+    assert.equal(rpc.local.requests.length, 2);
+    assert.match(JSON.stringify(requests[0].input), /independent prompt/);
+    for (const request of requests) {
+      assert.equal(JSON.stringify(request).includes(marker), false);
+      assert.doesNotMatch(JSON.stringify(request), /<goal_contract>/);
+    }
+  });
+
+  test(`Pi RPC /goal ${action} after message_end stays neutral after reload and tree restore`, async t => {
+    const rpc = await fixture(t, true, "context");
+    const marker = `late-cancel-${action}-marker`;
+    await rpc.command(`/goal ${marker}`);
+    await rpc.waitForBarrier("context");
+    const entries = await rpc.entries();
+    const target = entries.find(entry => entry.type === "custom_message" && String(entry.content).includes(marker));
+    assert.ok(target && typeof target.id === "string");
+    assert.equal(rpc.local.requests.length, 0);
+    await rpc.command(`/goal ${action}`);
+    rpc.releaseBarrier("context");
+    await rpc.until(() => rpc.settlements.length === 1, "late cancellation", 5000);
+    assertStopped(rpc, action);
+    assert.equal(rpc.local.requests.length, 0);
+    const stopped = await rpc.entries();
+    assert.ok(stopped.some(e => e.type === "context_edit" && e.targetId === target.id && e.replacement === null));
+    // Restore the terminal state before turn_end's edit to exercise the branch-local fallback too.
+    const terminal = stopped.filter(e => e.type === "custom" && e.customType === "pi-persistent").at(-1);
+    assert.ok(terminal && typeof terminal.id === "string");
+    await rpc.command("/reload");
+    assert.ok(rpc.events.some(e => e.message === "started: reload"));
+    await assertIndependentPayload(rpc, marker, "after reload");
+    await rpc.command(`/restore-branch ${terminal.id}`);
+    assert.ok(rpc.events.some(e => e.message === "branch restored"));
+    await assertIndependentPayload(rpc, marker, "after branch restore");
+    assert.equal(rpc.local.requests.length, 2);
+  });
+}
+
+async function assertIndependentPayload(rpc: Rpc, marker: string, prompt: string) {
+  const requests = await rpc.run(prompt, ["text"]);
+  assert.equal(requests.length, 1);
+  const payload = JSON.stringify(requests[0]);
+  assert.ok(payload.includes(prompt));
+  assert.equal(payload.includes(marker), false);
+  assert.doesNotMatch(payload, /<goal_contract>/);
+}
+
+for (const order of ["pause-first", "timer-first", "uncancelled"]) {
+  test(`Pi RPC quota retry waits for all settled handlers and queued commands: ${order}`, async t => {
+    const rpc = await fixture(t, true, "settled");
+    rpc.local.plans.push("quota", "text");
+    await rpc.command("/goal --quota-backoff 1s --verify 'touch done' retry");
+    await rpc.waitForBarrier("settled");
+    const retryAt = rpc.state.goal?.nextRetryAt;
+    assert.ok(retryAt);
+    assert.equal(rpc.settlements.length, 0);
+    assert.equal((await rpc.call("get_state")).isStreaming, false);
+    if (order !== "pause-first") await rpc.until(() => Date.now() >= retryAt + 100, "elapsed backoff");
+    // Sending the prompt is synchronous. The following RPC round trip fences its entry into Pi's queue.
+    const paused = order !== "uncancelled" ? rpc.command("/goal pause") : undefined;
+    await rpc.call("get_state");
+    if (order === "pause-first") assert.ok(Date.now() < retryAt);
+    await rpc.until(() => Date.now() >= retryAt + 100, "backoff during held settlement");
+    assert.equal(rpc.settlements.length, 0);
+    assert.equal(rpc.state.goal?.status, "usage_limited");
+    rpc.releaseBarrier("settled");
+    if (paused) {
+      await paused;
+      assert.equal(rpc.state.goal?.status, "paused");
+      assert.equal(rpc.state.goal.nextRetryAt, null);
+      assert.equal((await rpc.call("get_state")).isStreaming, false);
+      assert.deepEqual(rpc.starts, ["active"]);
+    } else {
+      await rpc.until(() => rpc.settlements.length === 2, "one quota retry", 5000);
+      assert.equal(rpc.state.goal?.status, "complete");
+      assert.deepEqual(rpc.starts, ["active", "resumed"]);
+    }
+    assert.equal(rpc.local.requests.length, paused ? 1 : 2);
+    assert.equal(rpc.settlements.length, paused ? 1 : 2);
+  });
+}
+
+test("Pi RPC tool-created goals can arm backoff without a prior goal command or extra model input", async t => {
+  const rpc = await fixture(t);
+  const requests = await rpc.run("create and pursue a goal", [
+    { name: "create_goal", input: { objective: "work" } }, "quota",
+  ]);
+  assert.equal(requests.length, 2);
+  assert.equal(rpc.state.goal?.status, "usage_limited");
+  assert.equal(rpc.state.goal.quotaWaits, 1);
+  assert.ok(rpc.state.goal.nextRetryAt);
+  await rpc.command("/goal pause");
+  assert.equal(rpc.local.requests.length, 2);
+  assert.doesNotMatch(JSON.stringify(await rpc.call("get_messages")), /\/goal status/);
+});
+
+for (const end of ["fork", "EOF", "SIGTERM", "SIGHUP", "ordinary"] as const) {
+  test(`Pi RPC deferred pursuit during an unrelated run: ${end}`, async t => {
+    const rpc = await fixture(t, true, "lifecycle");
+    rpc.local.plans.push("hold", "text");
+    await rpc.call("prompt", { message: "unrelated run" });
+    await rpc.until(() => rpc.local.requests.length === 1, "unrelated provider request");
+    await rpc.command("/goal --verify 'touch checked' deferred-marker");
+    assert.equal(rpc.state.goal?.status, "active");
+    assert.deepEqual(rpc.starts, ["user"]);
+    if (end === "fork") {
+      const { messages } = await rpc.call("get_fork_messages");
+      assert.ok(Array.isArray(messages) && messages.length === 1);
+      const result = await rpc.call("fork", { entryId: messages[0].entryId });
+      assert.equal(result.cancelled, false);
+      assert.equal(result.text, "unrelated run");
+    } else if (end !== "ordinary") {
+      await rpc.close(end === "EOF" ? undefined : end);
+    } else {
+      rpc.local.release();
+      await rpc.until(() => rpc.settlements.length === 2, "post-idle pursuit", 5000);
+      assert.equal(rpc.state.goal?.status, "complete");
+      assert.match(JSON.stringify(rpc.local.requests[1].input), /deferred-marker/);
+    }
+    assert.deepEqual(rpc.starts, end === "ordinary" ? ["user", "active"] : ["user"]);
+    assert.equal(rpc.local.requests.length, end === "ordinary" ? 2 : 1);
+    assert.equal(existsSync(path.join(rpc.cwd, "checked")), end === "ordinary");
+    rpc.checkClean();
+  });
+}

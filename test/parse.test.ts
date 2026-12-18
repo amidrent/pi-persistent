@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseDuration, parseGoal, parsePersist, parseTokens } from "../src/state/parse.ts";
-import { activeWallSec, isValidMaskedLogRef, normalizeMaskedLogRef, restoreFromBranch, SessionState } from "../src/state/store.ts";
+import {
+  activeWallSec, effectiveVerifyDeadlineMs, hardLimit, isValidMaskedLogRef, normalizeMaskedLogRef,
+  remainingWallMs, restoreFromBranch, SessionState,
+} from "../src/state/store.ts";
 import { STATE_TYPE, WAVE_SOURCE } from "../src/types.ts";
 
 function request(text: string) {
@@ -177,6 +180,48 @@ test("version 1 restores both new defaults and legacy wave limits without sharin
     Object.assign(goal, bad);
     assert.equal(restore(), undefined);
   }
+});
+
+test("version 1 validates baseline pairs, normalizes absent fields and still requires nullable fields", () => {
+  const state = new SessionState();
+  const goal = state.create(request("--verify true work"), 0, { state: "captured", fp: "original" });
+  const restore = (patch: Record<string, unknown>) => {
+    const data = { ...state.snapshot(), goal: { ...goal, ...patch } };
+    return restoreFromBranch({ getBranch: () => [{ type: "custom", customType: STATE_TYPE, data }] })?.goal;
+  };
+  assert.deepEqual(restore({}), goal);
+  for (const initialWorkspaceFp of [undefined, null]) {
+    const legacy = restore({ initialWorkspaceFp, initialWorkspaceFpState: undefined, recentMaskedLogs: undefined });
+    assert.deepEqual(legacy, { ...goal, initialWorkspaceFp: null, initialWorkspaceFpState: "legacy" });
+  }
+  for (const [initialWorkspaceFpState, initialWorkspaceFp] of [
+    [undefined, "stray"], ["captured", undefined], ["captured", null], ["incomplete", "stray"],
+    ["legacy", "stray"], ["legacy", undefined], ["incomplete", undefined], ["unknown", null], [null, null],
+    ...[0, {}, [], true].flatMap(value => [["captured", value], [value, null]]),
+  ]) {
+    assert.equal(restore({ initialWorkspaceFpState, initialWorkspaceFp }), undefined);
+  }
+  for (const key of ["lastWorkspaceFp", "completedAt", "tokenBudget", "wallBudgetSec", "verifiedCompleteGen"]) {
+    assert.equal(restore({ [key]: undefined }), undefined, key);
+  }
+  assert.equal(goal.initialWorkspaceFp, "original");
+});
+
+test("wall deadlines include active milliseconds across pauses and never extend the verifier timeout", () => {
+  const state = new SessionState();
+  const goal = state.create(request("--verify-timeout 2s work"), 1000);
+  assert.equal(remainingWallMs(goal, 1250), null);
+  assert.equal(effectiveVerifyDeadlineMs(goal, 1250), 3250);
+  goal.wallBudgetSec = 3;
+  state.transition("paused", 2751);
+  assert.equal(remainingWallMs(goal, 10_000), 1249);
+  assert.equal(state.resume({}, 10_000), undefined);
+  assert.equal(effectiveVerifyDeadlineMs(goal, 11_000), 11_249);
+  assert.equal(hardLimit(goal, 11_248), undefined);
+  assert.equal(hardLimit(goal, 11_249), "wall");
+  assert.equal(remainingWallMs(goal, 12_000), 0);
+  goal.tokensUsed = goal.tokenBudget = 10;
+  assert.equal(hardLimit(goal, 12_000), "tokens");
 });
 
 test("restore advances generation and reload pauses without charging paused time", () => {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.1 — 2026-12-18
+
+- Keep Pi's structured shell results intact when shortening text. Leave reads, nested calls and other structured results alone.
+- Make `/goal pause` and `/goal clear` abort goal-owned runs, including pending starts. A goal created during unrelated work waits for idle without interrupting that work.
+- Bound verification by the remaining active wall time. An exhausted budget takes precedence over a passing check.
+- Capture a baseline before starting a checked goal. Automatic completion now requires an observable workspace or deliverable change; explicit `update_goal` still runs the checks. Older version 1 snapshots retain their prior behavior.
+
 ## 1.1.0 — 2026-12-18
 
 - Rotate new goals by context usage instead of every 15 turns. `--wave-context auto` uses Pi's effective compaction reserve. `--wave-turns 0` disables the turn trigger; `--max-turns` remains an alias.

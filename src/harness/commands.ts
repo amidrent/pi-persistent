@@ -1,10 +1,13 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { parseGoal, parsePersist } from "../state/parse.ts";
-import type { GoalRequest, GoalState, PersistCommand } from "../types.ts";
+import type { GoalRequest, GoalState, InitialBaseline, Limits, PersistCommand } from "../types.ts";
+import { VerificationInterrupted } from "../verify/deliverables.ts";
+import { computeWorkspaceFingerprint } from "../verify/fingerprint.ts";
 import { resolveRoute } from "../model-layer/wire.ts";
 import { isOwnedVirtual, resolvePhysicalModel } from "../model-layer/virtual-models.ts";
 import { describeGoal } from "../ui/render.ts";
 import type { LoopHost } from "./host.ts";
+import { mechanical } from "./prompts.ts";
 
 function routeName(loop: LoopHost, ctx: ExtensionContext): string {
   const route = resolveRoute(ctx, loop.wire.allOpenAI);
@@ -76,40 +79,87 @@ async function persistCommand(loop: LoopHost, args: string, ctx: ExtensionContex
   ctx.ui.notify(describePersistent(loop, ctx), "info");
 }
 
-async function canReplace(current: GoalState, request: GoalRequest, ctx: ExtensionContext): Promise<boolean> {
-  if (request.replace || current.status === "complete") return true;
+function needsConsent(current: GoalState | null, request: GoalRequest): current is GoalState {
+  return current !== null && current.status !== "complete" && !request.replace;
+}
+
+async function canReplace(current: GoalState, request: GoalRequest, ctx: ExtensionContext, signal: AbortSignal) {
   if (ctx.mode === "tui" && ctx.hasUI) {
-    return ctx.ui.confirm("Replace active goal?", `Current goal\n${current.objective}\n\nNew goal\n${request.objective}`);
+    const text = `Current goal\n${current.objective}\n\nNew goal\n${request.objective}`;
+    return ctx.ui.confirm("Replace active goal?", text, { signal });
   }
   ctx.ui.notify("An unfinished goal is active. Pass --replace or run /goal clear first.", "warning");
   return false;
 }
 
-async function create(loop: LoopHost, request: GoalRequest, ctx: ExtensionContext): Promise<void> {
-  const { state } = loop;
-  const before = state.goalGeneration;
-  if (state.goal && !await canReplace(state.goal, request, ctx)) return;
-  if (state.goalGeneration !== before) return ctx.ui.notify("The goal changed. Check /goal status.", "warning");
-  const goal = state.create(request);
-  loop.persist(ctx);
-  loop.send("active", goal, true);
+async function captureBaseline(config: GoalRequest["config"], cwd: string, signal: AbortSignal): Promise<InitialBaseline | undefined> {
+  const wallMs = config.wallBudgetSec ? config.wallBudgetSec * 1000 : Infinity;
+  const deadlineMs = Date.now() + Math.min(5000, (config.verifyTimeoutSec ?? 120) * 1000, wallMs);
+  try {
+    const result = await computeWorkspaceFingerprint(cwd, config.deliverables ?? [], { signal, deadlineMs });
+    if (result.complete) return { state: "captured", fp: result.fp };
+  } catch (error) {
+    if (!(error instanceof VerificationInterrupted)) throw error;
+    if (!error.timedOut) return undefined;
+  }
+  return { state: "incomplete", fp: null };
 }
 
-function pause(loop: LoopHost, goal: GoalState, ctx: ExtensionContext): void {
+function commitGoal(loop: LoopHost, request: GoalRequest, ctx: ExtensionContext, baseline: InitialBaseline): void {
+  const previous = loop.state.goal?.id;
+  if (previous && loop.ownsCurrentOrPendingRun(previous)) loop.stopActiveRun(ctx, previous);
+  const goal = loop.state.create(request, Date.now(), baseline);
+  loop.persist(ctx, "on-dispatch");
+  loop.dispatchPursuit(ctx, "active", goal);
+}
+
+async function create(loop: LoopHost, request: GoalRequest, ctx: ExtensionContext): Promise<void> {
+  loop.cancelPendingCreate();
+  const { goal, goalGeneration: generation } = loop.state;
+  const controller = new AbortController();
+  const { signal } = controller;
+  loop.pendingCreate = { generation, controller };
+  try {
+    if (needsConsent(goal, request)) {
+      if (!await canReplace(goal, request, ctx, signal) || signal.aborted) return;
+    }
+    const baseline: InitialBaseline | undefined = mechanical(request.config)
+      ? await captureBaseline(request.config, ctx.cwd, signal) : { state: "legacy", fp: null };
+    if (!baseline || signal.aborted || loop.state.goalGeneration !== generation) return;
+    loop.pendingCreate = undefined;
+    commitGoal(loop, request, ctx, baseline);
+  } finally {
+    if (loop.pendingCreate?.controller === controller) loop.pendingCreate = undefined;
+  }
+}
+
+function stop(loop: LoopHost, ctx: ExtensionContext, goal: GoalState, action: "pause" | "clear"): void {
   loop.state.cancelPending();
-  if (goal.status !== "active" && goal.status !== "usage_limited") {
+  if (action === "pause" && goal.status !== "active" && goal.status !== "usage_limited") {
     return ctx.ui.notify(`Goal is ${goal.status}.`, "info");
   }
-  loop.state.transition("paused");
+  const owned = loop.stopActiveRun(ctx, goal.id);
+  if (action === "clear") loop.state.clear();
+  else loop.state.transition("paused");
   loop.persist(ctx);
-  loop.send("paused", goal, false);
+  const kind = action === "clear" ? "cleared" : "paused";
+  if (owned || ctx.isIdle()) loop.send(kind, goal, false);
+  else ctx.ui.notify(`Goal ${kind}.`, "info");
+}
+
+function resume(loop: LoopHost, ctx: ExtensionContext, goal: GoalState, limits: Partial<Limits>): void {
+  loop.state.cancelPending();
+  const problem = loop.state.resume(limits);
+  if (problem) return ctx.ui.notify(problem, "warning");
+  loop.persist(ctx, "on-dispatch");
+  loop.dispatchPursuit(ctx, "resumed", goal);
 }
 
 function forceWave(loop: LoopHost, ctx: ExtensionContext, goal: GoalState): void {
   if (goal.status !== "active") return ctx.ui.notify("Resume the goal before rotating waves.", "warning");
   loop.state.cancelPending();
   loop.state.forceWaveNextTurn = true;
-  if (ctx.isIdle()) loop.send("continuation", goal, true);
+  if (ctx.isIdle()) loop.dispatchPursuit(ctx, "continuation", goal);
   else ctx.ui.notify("Wave change requested at the next boundary.", "info");
 }
 
@@ -128,27 +178,48 @@ async function goalCommand(loop: LoopHost, args: string, ctx: ExtensionContext):
   if (cmd.kind === "statusbar") return toggleBar(loop, ctx, cmd.value);
   if (cmd.kind === "create") return create(loop, cmd.request, ctx);
   const goal = state.goal;
-  if (!goal) return ctx.ui.notify("No goal is set.", "warning");
-  if (cmd.kind === "pause") return pause(loop, goal, ctx);
-  if (cmd.kind === "clear") {
-    state.clear();
-    loop.persist(ctx);
-    return loop.send("cleared", goal, false);
-  }
   if (cmd.kind === "resume") {
-    state.cancelPending();
-    const problem = state.resume(cmd.limits);
-    if (problem) return ctx.ui.notify(problem, "warning");
-    loop.persist(ctx);
-    return loop.send("resumed", goal, ctx.isIdle());
+    if (!goal) return ctx.ui.notify("No goal is set.", "warning");
+    return resume(loop, ctx, goal, cmd.limits);
   }
-  forceWave(loop, ctx, goal);
+  const cancelled = loop.cancelPendingCreate();
+  if (!goal) {
+    if (!cancelled) ctx.ui.notify("No goal is set.", "warning");
+    return;
+  }
+  if (cmd.kind === "wave") return forceWave(loop, ctx, goal);
+  stop(loop, ctx, goal, cmd.kind);
 }
 
 function completions(values: string[]) {
   return (prefix: string) => {
     const matches = values.filter(v => v.startsWith(prefix)).map(value => ({ value, label: value }));
     return matches.length ? matches : null;
+  };
+}
+
+const goalDescription = "Start, inspect, pause, resume, rotate or clear a verifiable goal";
+
+function bindGoalCommand(loop: LoopHost) {
+  let wait: ExtensionCommandContext["waitForIdle"] | undefined;
+  let acquiring = false;
+  loop.waitForQuotaIdle = () => {
+    // Tool-created and restored goals may never have seen a command context. Pi 1.10
+    // dispatches registered commands synchronously before input handling, even while busy.
+    // Only invoke our resolved command, never submit an unresolved prompt to the model.
+    if (!wait) {
+      const commands = loop.pi.getCommands().filter(c => c.source === "extension" &&
+        /^goal(?::\d+)?$/.test(c.name) && c.description === goalDescription);
+      if (commands.length !== 1) return undefined;
+      acquiring = true;
+      try { loop.pi.sendUserMessage(`/${commands[0].name} status`, { expandPromptTemplates: true }); }
+      finally { acquiring = false; }
+    }
+    return wait?.();
+  };
+  return async (args: string, ctx: ExtensionCommandContext) => {
+    wait = ctx.waitForIdle?.bind(ctx);
+    if (!acquiring) await goalCommand(loop, args, ctx);
   };
 }
 
@@ -167,11 +238,11 @@ export function registerCommands(loop: LoopHost): void {
     handler: (args, ctx) => persistCommand(loop, args, ctx),
   });
   pi.registerCommand("goal", {
-    description: "Start, inspect, pause, resume, rotate or clear a verifiable goal",
+    description: goalDescription,
     getArgumentCompletions: completions(["status", "statusbar", "statusbar on", "statusbar off", "statusbar toggle",
       "pause", "resume", "clear", "wave", "--persistent ", "--verify ", "--deliverable ", "--replace ",
       "--wave-turns ", "--wave-context "]),
-    handler: (args, ctx) => goalCommand(loop, args, ctx),
+    handler: bindGoalCommand(loop),
   });
   pi.on("model_select", (event, ctx) => {
     if (!isOwnedVirtual(event.model)) return;

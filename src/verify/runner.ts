@@ -35,6 +35,12 @@ type Cache = Pick<GoalState, "generation" | "verifiedCompleteGen" | "verifiedCom
   "lastWorkspaceFp" | "lastWorkspaceFpComplete" | "lastVerifyStatus" | "lastVerifyExitCode" |
   "lastVerifySummary" | "lastErrorTail">;
 
+export interface VerificationRunOptions {
+  signal?: AbortSignal;
+  cache?: Cache;
+  deadlineMs?: number;
+}
+
 function emptyResult(): VerificationResult {
   return {
     passed: false, cached: false, timedOut: false, cancelled: false,
@@ -276,13 +282,16 @@ function finalize(run: Run): VerificationResult {
 }
 
 export async function runVerification(
-  config: VerificationConfig, cwd: string, signal?: AbortSignal, cache?: Cache,
+  config: VerificationConfig, cwd: string, options: VerificationRunOptions = {},
 ): Promise<VerificationResult> {
-  const budget = { deadlineMs: Date.now() + config.verifyTimeoutSec * 1000, signal };
+  const deadlineMs = Math.min(Date.now() + config.verifyTimeoutSec * 1000, options.deadlineMs ?? Infinity);
+  const budget = { deadlineMs, signal: options.signal };
   const result = emptyResult();
   const run = { cwd, budget, result, output: new Capture() };
   try {
-    await check(run, config, cache);
+    if (Number.isNaN(deadlineMs)) throw new Error("Invalid verification deadline");
+    checkTime(budget);
+    await check(run, config, options.cache);
   } catch (error) {
     if (error instanceof VerificationInterrupted) {
       result.timedOut = error.timedOut;
