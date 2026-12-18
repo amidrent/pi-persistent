@@ -10,7 +10,8 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { isRecord, type PersistedSnapshot } from "../src/types.ts";
+import { CONTRACT_ANCHOR_TYPE, EVENT_TYPE, isRecord, STATE_TYPE, type PersistedSnapshot } from "../src/types.ts";
+import { isValidContractAnchor } from "../src/state/store.ts";
 
 const cli = fileURLToPath(new URL("./bundle/cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
 // Use the CLI's own semver dependency, not a runtime dependency of the extension.
@@ -19,7 +20,8 @@ const candidate = ["--no-extensions", "-e", path.resolve("extensions/pi-persiste
 const physical = "gpt-6.3-astra";
 const virtual = physical + "-persistent";
 type ToolPlan = { name: "bash" | "read" | "codemode" | "create_goal" | "update_goal"; input: Json };
-type Plan = "text" | "hold" | "reject" | "other-error" | "complete" | "read" | "read-log" | "quota" | ToolPlan;
+type OutputPlan = "text" | ToolPlan | ToolPlan[];
+type Plan = OutputPlan | "hold" | "reject" | "other-error" | "complete" | "read" | "read-log" | "quota" | "unavailable" | "truncated";
 type Json = Record<string, unknown>;
 interface Body {
   model: string;
@@ -37,20 +39,24 @@ function bash(command: string): ToolPlan {
   return { name: "bash", input: { command } };
 }
 
-function streamResult(response: ServerResponse, plan: "text" | ToolPlan, number: number) {
-  const item = plan !== "text"
-    ? { type: "function_call", name: plan.name,
-      id: `fc_${number}`, call_id: `call_${number}`, status: "completed",
-      arguments: JSON.stringify(plan.input) }
-    : { type: "message", id: `msg_${number}`, role: "assistant", status: "completed",
-      content: [{ type: "output_text", text: "Local result", annotations: [] }] };
+function responseItems(plan: OutputPlan, number: number) {
+  if (plan === "text") return [{ type: "message", id: `msg_${number}`, role: "assistant", status: "completed",
+    content: [{ type: "output_text", text: "Local result", annotations: [] }] }];
+  return (Array.isArray(plan) ? plan : [plan]).map((call, index) => ({
+    type: "function_call", name: call.name, id: `fc_${number}_${index}`, call_id: `call_${number}_${index}`,
+    status: "completed", arguments: JSON.stringify(call.input),
+  }));
+}
+
+function streamResult(response: ServerResponse, plan: OutputPlan, number: number) {
+  const output = responseItems(plan, number);
   const result = {
-    id: `resp_${number}`, model: physical, status: "completed", output: [item],
+    id: `resp_${number}`, model: physical, status: "completed", output,
     usage: { input_tokens: 11, output_tokens: 5, total_tokens: 16, output_tokens_details: { reasoning_tokens: 2 } },
   };
   const events = [
     { type: "response.created", response: { id: result.id } },
-    { type: "response.output_item.done", output_index: 0, item },
+    ...output.map((item, output_index) => ({ type: "response.output_item.done", output_index, item })),
     { type: "response.completed", response: result },
   ];
   response.writeHead(200, { "content-type": "text/event-stream" });
@@ -84,11 +90,21 @@ class LocalResponses {
       this.held = res;
       return;
     }
-    if (plan === "quota") {
-      res.writeHead(429, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: { code: "rate_limit", message: "Rate limit exceeded" } }));
+    if (plan === "truncated") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end('data: {"type":"response.created","response":{"id":"resp_interrupted"}}\n\n');
       return;
     }
+    if (plan === "quota" || plan === "unavailable") {
+      const code = plan === "quota" ? "rate_limit" : "subscription_sharing_user_unavailable";
+      res.writeHead(plan === "quota" ? 429 : 503, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code, message: plan === "quota" ? "Rate limit exceeded" : code } }));
+      return;
+    }
+    this.respondToTurn(res, plan);
+  }
+
+  private respondToTurn(res: ServerResponse, plan?: Plan) {
     const n = this.requests.length;
     if (plan === "read-log") {
       const log = /Full log at (.+) …/.exec(lastOutput(this.requests[n - 1]));
@@ -132,13 +148,52 @@ class Rpc {
   private child: ChildProcessWithoutNullStreams;
   private closed = false;
 
-  constructor(readonly cwd: string, env: NodeJS.ProcessEnv, readonly local: LocalResponses, args: string[] = []) {
-    this.child = spawn(process.execPath, [cli, ...args, "--mode", "rpc", "--offline", "--no-session", "--no-approve",
-      "--provider", "openai", "--model", physical, "--thinking", "high"], { cwd, env });
-    this.child.stdout.setEncoding("utf8").on("data", text => this.read(text));
-    this.child.stderr.setEncoding("utf8").on("data", text => { this.stderr += text; });
-    this.child.once("close", () => { this.closed = true; });
-    this.child.on("error", e => { this.stderr += e.message; });
+  constructor(readonly cwd: string, private env: NodeJS.ProcessEnv, readonly local: LocalResponses,
+    private options: { args: string[]; sessionFile?: string }) {
+    this.child = this.launch();
+  }
+
+  private launch() {
+    const { args, sessionFile } = this.options;
+    const session = sessionFile ? ["--session", sessionFile] : ["--no-session"];
+    const child = spawn(process.execPath, [cli, ...args, "--mode", "rpc", "--offline", ...session, "--no-approve",
+      "--provider", "openai", "--model", physical, "--thinking", "high"], { cwd: this.cwd, env: this.env });
+    child.stdout.setEncoding("utf8").on("data", text => this.read(text));
+    child.stderr.setEncoding("utf8").on("data", text => { this.stderr += text; });
+    child.once("close", () => { this.closed = true; });
+    child.on("error", e => { this.stderr += e.message; });
+    return child;
+  }
+
+  async restart() {
+    assert.ok(this.options.sessionFile);
+    await this.close();
+    this.checkClean();
+    this.closed = false;
+    this.buffer = "";
+    this.events.length = 0;
+    this.child = this.launch();
+  }
+
+  persistedEntries(): Json[] {
+    const { sessionFile } = this.options;
+    assert.ok(sessionFile);
+    return readFileSync(sessionFile, "utf8").trim().split("\n").map(line => {
+      const entry: unknown = JSON.parse(line);
+      assert.ok(isRecord(entry));
+      return entry;
+    });
+  }
+
+  async sessionId() {
+    const { sessionFile, sessionId } = await this.call("get_state");
+    assert.equal(sessionFile, this.options.sessionFile);
+    assert.ok(typeof sessionId === "string" && sessionId.length > 0);
+    return sessionId;
+  }
+
+  get notices() {
+    return this.events.filter(e => e.method === "notify").map(e => String(e.message));
   }
 
   private read(text: string) {
@@ -199,7 +254,7 @@ class Rpc {
 
   get state(): PersistedSnapshot {
     const entry = this.events.map(e => e.entry).filter(isRecord)
-      .filter(e => e.type === "custom" && e.customType === "pi-persistent").at(-1);
+      .filter(e => e.type === "custom" && e.customType === STATE_TYPE).at(-1);
     assert.ok(entry);
     return entry.data as PersistedSnapshot;
   }
@@ -301,7 +356,8 @@ test("Pi --list-models rejects an invalid sibling model and shows stock limits o
   assertCatalog(stdout, "openai", ["272K", "128K", "yes"]);
 });
 
-type Observer = "start" | "settled" | "context" | "lifecycle";
+type Observer = "start" | "settled" | "context" | "lifecycle" | "persistence" | "hud" | "retry" | "steer" |
+  "passive" | "passive-settled" | "strip" | "review-steer" | "review-followUp";
 
 function observer(root: string, point: Observer) {
   const file = path.join(root, "observer.ts");
@@ -311,9 +367,10 @@ function observer(root: string, point: Observer) {
     import { setTimeout as delay } from "node:timers/promises";
     export default function (pi) {
       const point = ${JSON.stringify(point)};
+      const barrier = point === "passive-settled" ? "settled" : point;
       async function hold(name, ctx) {
         const release = "release-" + name;
-        if (point !== name || existsSync(release)) return;
+        if (barrier !== name || existsSync(release)) return;
         ctx.ui.notify(name + " held", "info");
         const until = Date.now() + 10000;
         while (!existsSync(release) && Date.now() < until) await delay(10);
@@ -327,7 +384,46 @@ function observer(root: string, point: Observer) {
       });
       pi.on("context", (_event, ctx) => hold("context", ctx));
       pi.on("agent_settled", (_event, ctx) => hold("settled", ctx));
-      if (point === "context") {
+      if (point === "hud") {
+        pi.registerVirtualModel({ provider: "openai", id: "foreign-router", name: "Test router", contextWindow: 1000000,
+          route: (_, ctx) => ({ model: ctx.modelRegistry.find("openai", "routed-small"), thinkingLevel: "off" }) });
+      }
+      if (point === "retry") {
+        pi.on("agent_before_settle", (event, ctx) => ctx.ui.notify("before settle: " + event.outcome, "info"));
+      }
+      if (point.startsWith("review-")) {
+        const deliverAs = point.slice("review-".length);
+        let queued = false;
+        pi.on("agent_before_settle", (event, ctx) => {
+          if (queued) return;
+          queued = true;
+          pi.sendMessage({ customType: "review", content: "Create report", display: false }, { triggerTurn: true, deliverAs });
+          if (!event.entries.length && !ctx.hasPendingMessages()) ctx.ui.notify("review queued before goal settlement", "info");
+        });
+      }
+      if (point === "passive" || point === "passive-settled") {
+        pi.on("agent_end", () => {
+          pi.sendMessage({ customType: "note", content: "passive note", display: false }, { triggerTurn: false });
+        });
+        pi.on("agent_before_settle", (event, ctx) => {
+          const note = event.context.pendingMessages.some(m => m.role === "custom" && m.customType === "note");
+          if (note && !ctx.hasPendingMessages()) ctx.ui.notify("passive note pending", "info");
+        });
+      }
+      if (point === "steer") {
+        pi.registerCommand("ext-steer", { handler: async (content, ctx) => {
+          pi.sendMessage({ customType: "ext-steer", content, display: false }, { deliverAs: "steer" });
+          ctx.ui.notify("user queue: " + ctx.hasPendingMessages(), "info");
+        } });
+      }
+      if (point === "strip") {
+        pi.on("tool_result", (event, ctx) => {
+          if (event.toolName !== "read") return;
+          pi.setActiveTools(pi.getActiveTools().filter(name => name !== "update_goal"));
+          if (!pi.getActiveTools().includes("update_goal")) ctx.ui.notify("update_goal stripped", "info");
+        });
+      }
+      if (point === "context" || point === "persistence") {
         pi.registerCommand("reload", { handler: async (_, ctx) => { await ctx.reload(); } });
         pi.registerCommand("restore-branch", { handler: async (id, ctx) => { await ctx.navigateTree(id); } });
         pi.on("session_start", (event, ctx) => ctx.ui.notify("started: " + event.reason, "info"));
@@ -336,6 +432,30 @@ function observer(root: string, point: Observer) {
     }
   `);
   return file;
+}
+
+function extensionArgs(root: string, point?: Observer | "codemode") {
+  if (!point || point === "codemode") return candidate;
+  const companion = ["-e", observer(root, point)];
+  return point.startsWith("review-") ? [...companion, ...candidate] : [...candidate, ...companion];
+}
+
+function directOptions(root: string, baseUrl: string, extra?: Observer | "codemode") {
+  const profile = path.join(root, "profile");
+  const base = { baseUrl, apiKey: "local-only" };
+  const small = extra === "hud" ? [{ id: "routed-small", api: "openai-responses", contextWindow: 128000 }] : undefined;
+  writeFileSync(path.join(profile, "models.json"), jsoncProviders(
+    { ...base, models: small, modelOverrides: { [physical]: { contextWindow: 1000000 } } },
+    { ...base, models: [{ id: physical, type: "text", contextWindow: 1000000 }] },
+  ));
+  const settings: Json = { retry: { enabled: extra === "retry" } };
+  if (extra === "persistence") settings.compaction = { keepRecentTokens: 100 };
+  if (extra === "hud") settings.compaction = { reserveTokens: 0, modelOverrides: {
+    [`openai/${physical}`]: { reserveTokens: 200000 }, [`openai/${virtual}`]: { reserveTokens: 400000 },
+  } };
+  if (extra) writeFileSync(path.join(profile, "settings.json"), JSON.stringify(settings));
+  const sessionFile = extra === "persistence" ? path.join(root, "session.jsonl") : undefined;
+  return { args: extensionArgs(root, extra), sessionFile };
 }
 
 async function fixture(t: TestContext, direct = false, extra?: Observer | "codemode") {
@@ -353,14 +473,7 @@ async function fixture(t: TestContext, direct = false, extra?: Observer | "codem
   });
   const baseUrl = await local.start();
   if (direct) {
-    const base = { baseUrl, apiKey: "local-only" };
-    writeFileSync(path.join(profile, "models.json"), jsoncProviders(
-      { ...base, modelOverrides: { [physical]: { contextWindow: 1000000 } } },
-      { ...base, models: [{ id: physical, type: "text", contextWindow: 1000000 }] },
-    ));
-    if (extra) writeFileSync(path.join(profile, "settings.json"), JSON.stringify({ retry: { enabled: false } }));
-    const args = extra && extra !== "codemode" ? [...candidate, "-e", observer(root, extra)] : candidate;
-    rpc = new Rpc(cwd, env, local, args);
+    rpc = new Rpc(cwd, env, local, directOptions(root, baseUrl, extra));
     return rpc;
   }
   const models = [{ id: physical, reasoning: true, contextWindow: 128000,
@@ -378,7 +491,7 @@ async function fixture(t: TestContext, direct = false, extra?: Observer | "codem
   }
   const installed = await run("install", pkg);
   assert.equal(installed.stderr.trim(), "");
-  rpc = new Rpc(cwd, env, local, extra === "codemode" ? ["--tools", "+codemode"] : []);
+  rpc = new Rpc(cwd, env, local, { args: extra === "codemode" ? ["--tools", "+codemode"] : [] });
   return rpc;
 }
 
@@ -413,6 +526,111 @@ test("explicit Pi RPC candidate exposes Turn-0 limits and starts a goal with aut
   await rpc.call("abort");
   rpc.checkClean();
 });
+
+test("RPC status distinguishes Turn-0 catalog and actual routed limits, and warns once per Astra mismatch", async t => {
+  const rpc = await fixture(t, true, "hud");
+  await rpc.call("set_model", { provider: "openai", modelId: "foreign-router" });
+  await rpc.command("/goal status");
+  assert.match(rpc.notices.at(-1)!, /^No goal is set.*\nContext .*\/1M \(catalog\) · Pi compact >1M \(catalog\)/);
+  assert.equal(rpc.local.requests.length, 0);
+  const [routed] = await rpc.run("/goal --verify 'touch done' route test", ["text"]);
+  assert.equal(routed.model, "routed-small");
+  for (const command of ["/goal status", "/persist status"]) {
+    await rpc.command(command);
+    const message = rpc.notices.at(-1)!;
+    assert.match(message, /\/128K \(catalog 1M; router-dependent\) · Wave >=108\.8K \(auto, observed\) · Pi compact >128K \(observed\)/);
+    assert.doesNotMatch(message, /Wave >=850K|Pi compact >1M/);
+  }
+  await rpc.call("set_model", { provider: "openai", modelId: virtual });
+  for (const command of ["/persist status", "/goal status", "/persist status", "/goal status"]) {
+    await rpc.command(command);
+    const status = rpc.notices.at(-1)!;
+    assert.match(status, command.startsWith("/goal") ? /^Goal complete.*\nWave / : /^Persistent on.*\nWire .*\nDeadline .*\nLedger /);
+    assert.match(status, /Context .*1M.* · Wave >=510K \(auto\) · Pi compact >600K/);
+  }
+  const warnings = rpc.events.filter(e => e.notifyType === "warning" && String(e.message).includes("compaction.modelOverrides"));
+  assert.equal(warnings.length, 1);
+  assert.ok(String(warnings[0].message).includes(`"openai/${virtual}": { "reserveTokens": 200000 }`));
+  assert.equal(rpc.local.requests.length, 1);
+});
+
+function inputText(item: Json): string {
+  if (typeof item.content === "string") return item.content;
+  if (!Array.isArray(item.content)) return "";
+  return item.content.filter(isRecord).map(block => String(block.text ?? "")).join("");
+}
+
+async function compactActiveGoal(rpc: Rpc) {
+  const id = await rpc.sessionId();
+  await rpc.run("earlier user history " + "background ".repeat(150), ["text"]);
+  writeFileSync(path.join(rpc.cwd, "evidence.txt"), "retained evidence");
+  await rpc.run("/goal --no-progress 1 --verify false inspect evidence", ["read", "text"]);
+  assert.equal(rpc.state.goal?.status, "blocked");
+  // Navigate to the real active turn_end snapshot just before settlement. This
+  // leaves Pi idle for manual compaction without editing JSONL or faking hooks.
+  const active = (await rpc.entries()).filter(e => e.customType === STATE_TYPE && isRecord(e.data) &&
+    isRecord(e.data.goal) && e.data.goal.status === "active" && e.data.goal.totalTurns === 2).at(-1);
+  assert.ok(active && typeof active.id === "string");
+  await rpc.command(`/restore-branch ${active.id}`);
+  await rpc.command("/goal status");
+  assert.match(rpc.notices.at(-1)!, /^Goal active/);
+  rpc.local.plans.push("text");
+  const result = await rpc.call("compact");
+  assert.match(String(result.summary), /Local result/);
+  assert.match(JSON.stringify(rpc.local.requests.at(-1)?.input), /earlier user history/);
+  assert.equal(rpc.state.goal?.status, "active");
+  const records = rpc.persistedEntries();
+  assert.equal(records[0].id, id);
+  const compaction = records.find(e => e.type === "compaction");
+  assert.ok(compaction && compaction.fromHook !== true && compaction.summary === result.summary);
+  const anchors = records.filter(e => e.type === "custom" && e.customType === CONTRACT_ANCHOR_TYPE);
+  assert.equal(anchors.length, 1);
+  const { data } = anchors[0];
+  assert.ok(isValidContractAnchor(data));
+  assert.equal(data.goalId, rpc.state.goal?.id);
+  assert.equal(data.compactionId, compaction.id);
+  // The activity index belongs to the frozen anchor, not the resume trigger.
+  assert.match(data.content, /"recentTools":\[\{"tool":"read".*"status":"ok"/);
+  return { id, frozen: data.content };
+}
+
+function assertFrozenPayload(body: Body, frozen: string, trigger: string) {
+  const texts = body.input.map(inputText);
+  assert.equal(texts.filter(text => text === frozen).length, 1);
+  assert.equal(texts.filter(text => text.includes('"recentTools"')).length, 1);
+  const summary = texts.findIndex(text => text.includes("compacted into the following summary"));
+  const retained = body.input.findIndex((item, i) => i > summary && item.role === "assistant" && texts[i] === "Local result");
+  const anchor = texts.indexOf(frozen);
+  assert.ok(summary >= 0 && retained > summary && anchor > retained);
+  assert.ok(texts.indexOf(trigger) > anchor);
+}
+
+for (const mode of ["reload", "paused restart", "active restart"]) {
+  test(`RPC native compact restores exactly one frozen contract after ${mode}`, async t => {
+    const rpc = await fixture(t, true, "persistence");
+    const { id, frozen } = await compactActiveGoal(rpc);
+    if (mode === "reload") {
+      await rpc.command("/reload");
+      assert.ok(rpc.notices.includes("started: reload"));
+      assert.ok(rpc.notices.some(message => message.startsWith("Goal paused after reload")));
+    } else {
+      if (mode === "paused restart") await rpc.command("/goal pause");
+      await rpc.restart();
+    }
+    assert.equal(await rpc.sessionId(), id);
+    await rpc.command("/goal status");
+    const active = mode === "active restart";
+    assert.match(rpc.notices.at(-1)!, active ? /^Goal active/ : /^Goal paused/);
+    const user = "continue with the same objective";
+    const requests = await rpc.run(active ? user : "/goal resume", ["text"]);
+    assert.equal(requests.length, 1);
+    const resume = rpc.persistedEntries().find(e => e.customType === EVENT_TYPE && isRecord(e.details) && e.details.kind === "resumed");
+    if (active) assert.equal(resume, undefined);
+    else assert.ok(typeof resume?.content === "string" && !resume.content.includes('"recentTools"'));
+    assertFrozenPayload(requests[0], frozen, active ? user : String(resume?.content));
+    assert.equal(rpc.state.goal?.status, "blocked");
+  });
+}
 
 test("installed Pi RPC package loads cleanly, exposes both virtual models and dispatches commands without confirm", async t => {
   const rpc = await fixture(t);
@@ -526,7 +744,11 @@ test("RPC stdin EOF cancels natural-yield verification before Pi waits for idle"
 });
 
 function goalTools(body: Body) {
-  return (body.tools ?? []).map(tool => String(tool.name)).filter(name => name.endsWith("_goal")).sort();
+  // Stock Astra declares tools inside input; the local catalog fixture uses top-level tools.
+  const additional = body.input.flatMap(item =>
+    item.type === "additional_tools" && Array.isArray(item.tools) ? item.tools.filter(isRecord) : []);
+  const tools = [...(body.tools ?? []), ...additional];
+  return tools.map(tool => String(tool.name)).filter(name => name.endsWith("_goal")).sort();
 }
 
 test("Pi RPC makes no extra budgeted request and later allows ordinary tools", async t => {
@@ -585,6 +807,249 @@ test("RPC 429 settles, retries from idle, and respects pause during the next wai
   await delay(2100);
   assert.equal(rpc.local.requests.length, 3);
   assert.equal(rpc.settlements.length, 3);
+});
+
+test("RPC disabled native retry recovers from HTTP 503 and HTTP 200 premature SSE termination via idle backoff", async t => {
+  const rpc = await fixture(t, true, "lifecycle");
+  for (const failure of ["unavailable", "truncated"] as const) {
+    const before = rpc.settlements.length;
+    const count = rpc.local.requests.length;
+    const requests = await rpc.run(`/goal --quota-waits 1 --quota-backoff 1s --verify 'touch ${failure}' recover`, [failure]);
+    assert.equal(requests.length, 1);
+    assert.equal(rpc.state.goal?.status, "usage_limited");
+    assert.equal(rpc.state.goal?.quotaWaits, 1);
+    const errors = rpc.events.filter(e => e.type === "message_end" && isRecord(e.message) && e.message.stopReason === "error");
+    const error = errors.at(-1)?.message;
+    assert.ok(isRecord(error));
+    const expected = failure === "unavailable" ? /subscription_sharing_user_unavailable/ : /stream ended before a terminal response event/i;
+    assert.match(String(error.errorMessage), expected);
+    rpc.local.plans.push("text");
+    await rpc.until(() => rpc.settlements.length === before + 2, `idle recovery: ${failure}`, 15000);
+    assert.equal(rpc.local.requests.length, count + 2);
+    assert.equal(rpc.state.goal?.status, "complete");
+    assert.equal(rpc.state.goal?.nextRetryAt, null);
+    assert.equal(rpc.state.goal?.quotaWaits, 1);
+    assert.ok(existsSync(path.join(rpc.cwd, failure)));
+  }
+  assert.deepEqual(rpc.starts, ["active", "resumed", "active", "resumed"]);
+  assert.equal(rpc.events.some(e => e.type === "auto_retry_start"), false);
+});
+
+test("RPC Pi finishes its default native retry before settlement without competing extension retries", async t => {
+  const rpc = await fixture(t, true, "retry");
+  const requests = await rpc.run("/goal --quota-backoff 1s --verify 'touch done' recover", ["unavailable", "truncated", "text"]);
+  assert.equal(requests.length, 3);
+  const lifecycle = rpc.events.flatMap(e => {
+    if (e.type === "auto_retry_start" || e.type === "auto_retry_end" || e.type === "agent_settled") return [e.type];
+    if (e.method === "notify" && String(e.message).startsWith("before settle:")) return [String(e.message)];
+    return [];
+  });
+  assert.deepEqual(lifecycle, ["auto_retry_start", "auto_retry_start", "auto_retry_end", "before settle: completed", "agent_settled"]);
+  const retries = rpc.events.filter(e => e.type === "auto_retry_start");
+  assert.match(String(retries[0].errorMessage), /subscription_sharing_user_unavailable/);
+  assert.match(String(retries[1].errorMessage), /stream ended before a terminal response event/i);
+  assert.equal(rpc.events.find(e => e.type === "auto_retry_end")?.success, true);
+  assert.deepEqual(rpc.starts, ["active"]);
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.equal(rpc.state.goal?.quotaWaits, 0);
+  assert.equal(rpc.state.goal?.nextRetryAt, null);
+  assert.ok(!(await rpc.entries()).some(e => e.customType === STATE_TYPE && JSON.stringify(e.data).includes("usage_limited")));
+});
+
+const blockPlan: ToolPlan = { name: "update_goal", input: { status: "blocked", reason: "Missing dataset permission" } };
+
+test("RPC blocked update stops without verification and a one-turn cap still allows final-wave completion", async t => {
+  const rpc = await fixture(t, true);
+  const blocked = await rpc.run("/goal --verify 'touch checked' task", [blockPlan, "text"]);
+  assert.equal(blocked.length, 2);
+  assert.match(lastOutput(blocked[1]), /Blocker recorded/);
+  assert.equal(rpc.state.goal?.status, "blocked");
+  assert.equal(rpc.state.goal?.blocker, blockPlan.input.reason);
+  assert.equal(existsSync(path.join(rpc.cwd, "checked")), false);
+  const complete = await rpc.run("/goal --replace --waves 1 --wave-turns 1 finish", ["complete", "text"]);
+  assert.equal(complete.length, 2);
+  assert.match(lastOutput(complete[1]), /Completion requested/);
+  assert.doesNotMatch(JSON.stringify(complete[1].input), /Goal handoff for wave/);
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.equal(rpc.state.goal?.currentWave, 1);
+  assert.equal(rpc.state.goal?.totalTurns, 2);
+  assert.equal((await rpc.entries()).some(e => e.type === "compaction"), false);
+});
+
+for (const delivery of ["steer", "followUp"] as const) {
+  test(`RPC earlier agent_before_settle ${delivery} reaches the next request before goal verification`, async t => {
+    const rpc = await fixture(t, true, `review-${delivery}`);
+    const requests = await rpc.run("/goal --no-progress 1 --deliverable report task",
+      ["text", bash("printf done > report"), "text"]);
+    assert.ok(rpc.notices.includes("review queued before goal settlement"));
+    assert.equal(requests.length, 3);
+    assert.equal(requests[1].input.filter(item => inputText(item) === "Create report").length, 1);
+    for (const request of requests) {
+      assert.deepEqual(goalTools(request), ["create_goal", "get_goal", "update_goal"]);
+      assert.doesNotMatch(JSON.stringify(request.input), /Goal blocked|tools are no longer available|Still unavailable:/i);
+    }
+    const entries = await rpc.entries();
+    assert.ok(!entries.some(e => e.customType === STATE_TYPE && isRecord(e.data) && isRecord(e.data.goal) &&
+      (e.data.goal.status === "blocked" || e.data.goal.lastVerifyStatus === "fail")));
+    assert.equal(readFileSync(path.join(rpc.cwd, "report"), "utf8"), "done");
+    assert.equal(rpc.state.goal?.status, "complete");
+    assert.equal(rpc.state.goal?.totalContinuations, 0);
+  });
+}
+
+for (const timing of ["during", "after"]) {
+  test(`RPC passive verification waits for downstream agent_settled: pause ${timing} the barrier`, async t => {
+    const rpc = await fixture(t, true, "passive-settled");
+    const started = path.join(rpc.cwd, "started");
+    rpc.local.plans.push("text");
+    await rpc.command("/goal --verify 'touch started; sleep 2; touch done' task");
+    await rpc.waitForBarrier("settled");
+    assert.ok(rpc.notices.includes("passive note pending"));
+    const queued = timing === "during" ? rpc.command("/goal pause") : undefined;
+    // Fence the queued command, then let the zero-delay timer fire while Pi reports idle.
+    assert.equal((await rpc.call("get_state")).isStreaming, false);
+    await delay(250);
+    assert.equal(rpc.settlements.length, 0);
+    const premature = existsSync(started);
+    rpc.releaseBarrier("settled");
+    if (queued) await queued;
+    else {
+      await rpc.until(() => existsSync(started), "verifier after downstream release");
+      await rpc.command("/goal pause");
+    }
+    assert.equal(premature, false, "verification began while agent_settled was held");
+    assert.equal(rpc.state.goal?.status, "paused");
+    await delay(2100);
+    assert.equal(existsSync(started), timing === "after");
+    assert.equal(existsSync(path.join(rpc.cwd, "done")), false);
+    assert.equal(rpc.state.goal?.status, "paused");
+    assert.equal(rpc.state.goal?.lastVerifyStatus, null);
+    assert.equal(rpc.local.requests.length, 1);
+    rpc.checkClean();
+  });
+}
+
+test("RPC /goal pause promptly interrupts a slow verifier after a passive note", async t => {
+  const rpc = await fixture(t, true, "passive");
+  rpc.local.plans.push("text");
+  await rpc.command("/goal --verify 'touch started; sleep 10; touch done' task");
+  await rpc.until(() => existsSync(path.join(rpc.cwd, "started")), "passive verifier started");
+  const start = performance.now();
+  await rpc.command("/goal pause");
+  const elapsed = performance.now() - start;
+  t.diagnostic(`Passive verifier pause: ${elapsed.toFixed(1)} ms`);
+  assert.ok(elapsed < 3000, `pause took ${elapsed} ms`);
+  assert.equal(rpc.state.goal?.status, "paused");
+  await delay(10_100 - elapsed); // Even a detached verifier would have reached `touch done` by now.
+  assert.equal(existsSync(path.join(rpc.cwd, "done")), false);
+  assert.equal(rpc.state.goal?.status, "paused");
+  assert.equal(rpc.state.goal?.lastVerifyStatus, null);
+  assert.equal(rpc.local.requests.length, 1);
+  rpc.checkClean();
+});
+
+test("RPC repeating passive notes on text-only turns rotate once and enforce max_waves", async t => {
+  const rpc = await fixture(t, true, "passive");
+  rpc.local.plans.push(...Array<Plan>(6).fill("text"));
+  await rpc.command("/goal --waves 2 --wave-turns 1 --no-progress 5 task");
+  await rpc.until(() => rpc.state.goal?.status !== "active", "terminal wave budget");
+  assert.equal(rpc.state.goal?.currentWave, 2);
+  assert.equal(rpc.state.goal?.status, "budget_limited");
+  assert.equal(rpc.state.goal?.budgetExceededReason, "max_waves");
+  assert.equal(rpc.local.requests.length, 3);
+  assert.equal(rpc.notices.filter(note => note === "passive note pending").length, 2);
+  const waves = (await rpc.entries()).filter(entry => entry.type === "compaction");
+  assert.equal(waves.length, 1);
+  assert.match(String(waves[0].summary), /Goal handoff for wave 2/);
+  assert.match(JSON.stringify(rpc.local.requests[2].input), /Goal handoff for wave 2/);
+});
+
+test("RPC passive agent_end note does not strand an active goal before verification", async t => {
+  const rpc = await fixture(t, true, "passive");
+  const requests = await rpc.run("/goal --verify 'touch checked' task", ["text"]);
+  await rpc.until(() => rpc.state.goal?.status === "complete", "passive verification result");
+  assert.ok(rpc.notices.includes("passive note pending"));
+  assert.equal(requests.length, 1);
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.ok(existsSync(path.join(rpc.cwd, "checked")));
+  const notes = (await rpc.entries()).filter(entry => entry.type === "custom_message" && entry.customType === "note");
+  assert.deepEqual(notes.map(entry => entry.content), ["passive note"]);
+});
+
+test("RPC passive note resumes a failed verification once via agent_settled", async t => {
+  const rpc = await fixture(t, true, "passive");
+  rpc.local.plans.push("text", "text");
+  await rpc.command("/goal --verify 'if test -f first; then touch checked; else touch first; exit 1; fi' task");
+  await rpc.until(() => rpc.settlements.length === 2, "continuation after passive settlement");
+  const firstEnd = rpc.events.indexOf(rpc.settlements[0]);
+  const secondEnd = rpc.events.indexOf(rpc.settlements[1]);
+  const first = rpc.events.slice(firstEnd + 1, secondEnd).map(e => e.entry).filter(isRecord)
+    .find(e => e.customType === STATE_TYPE)?.data;
+  assert.ok(isRecord(first) && isRecord(first.goal));
+  assert.equal(first.goal.lastVerifyStatus, "fail");
+  assert.equal(first.goal.status, "active");
+  assert.equal(first.goal.totalContinuations, 1);
+  assert.equal(first.goal.totalTurns, 1);
+  await rpc.until(() => rpc.state.goal?.status === "complete", "second passive verification result");
+  assert.deepEqual(rpc.starts, ["active", "continuation"]);
+  assert.equal(rpc.local.requests.length, 2);
+  assert.ok(rpc.local.requests[1].input.some(item => inputText(item) === "passive note"));
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.equal(rpc.state.goal?.lastVerifyStatus, "pass");
+  assert.ok(existsSync(path.join(rpc.cwd, "checked")));
+});
+
+test("RPC passive note preserves a valid update_goal blocker without running verification", async t => {
+  const rpc = await fixture(t, true, "passive");
+  const requests = await rpc.run("/goal --verify 'touch checked' task", [blockPlan, "text"]);
+  await rpc.until(() => rpc.state.goal?.status === "blocked", "passive blocker settlement");
+  assert.ok(rpc.notices.includes("passive note pending"));
+  assert.equal(requests.length, 2);
+  assert.match(lastOutput(requests[1]), /Blocker recorded/);
+  assert.equal(rpc.state.goal?.status, "blocked");
+  assert.equal(rpc.state.goal?.blocker, blockPlan.input.reason);
+  assert.equal(existsSync(path.join(rpc.cwd, "checked")), false);
+});
+
+for (const source of ["user", "extension"]) {
+  test(`RPC mid-bash ${source} steering supersedes a later blocker in the same tool batch`, async t => {
+    const rpc = await fixture(t, true, "steer");
+    const slow = bash("touch running; n=0; while [ ! -f release-bash ] && [ $n -lt 500 ]; do sleep 0.02; n=$((n+1)); done; test -f release-bash");
+    rpc.local.plans.push([slow, blockPlan], "text");
+    await rpc.command("/goal --verify 'touch checked' process data");
+    await rpc.until(() => existsSync(path.join(rpc.cwd, "running")), "slow bash running");
+    const marker = `permission granted by ${source}`;
+    if (source === "user") assert.equal((await rpc.call("steer", { message: marker })).disposition, "queued");
+    else {
+      await rpc.command(`/ext-steer ${marker}`);
+      assert.ok(rpc.notices.includes("user queue: false"));
+    }
+    assert.equal(toolEnds(rpc, "bash").length, 0);
+    assert.equal(toolEnds(rpc, "update_goal").length, 0);
+    rpc.releaseBarrier("bash");
+    await rpc.until(() => rpc.settlements.length === 1, "steered settlement");
+    assert.deepEqual(rpc.events.filter(e => e.type === "tool_execution_end").map(e => [e.toolName, e.isError]),
+      [["bash", false], ["update_goal", false]]);
+    assert.equal(rpc.local.requests.length, 2);
+    const next = rpc.local.requests[1];
+    assert.match(lastOutput(next), /Blocker recorded/);
+    assert.ok(next.input.some(item => inputText(item) === marker));
+    assert.equal(rpc.state.goal?.status, "complete");
+    assert.equal(rpc.state.goal?.blocker, null);
+    assert.ok(existsSync(path.join(rpc.cwd, "checked")));
+  });
+}
+
+test("RPC restores stripped update_goal before Pi snapshots the very next provider request", async t => {
+  const rpc = await fixture(t, true, "strip");
+  writeFileSync(path.join(rpc.cwd, "evidence.txt"), "current evidence");
+  const requests = await rpc.run("/goal inspect", ["read", "complete", "text"]);
+  assert.equal(requests.length, 3);
+  assert.ok(rpc.notices.includes("update_goal stripped"));
+  assert.deepEqual(goalTools(requests[1]), ["create_goal", "get_goal", "update_goal"]);
+  assert.doesNotMatch(JSON.stringify(requests[1].input), /tools are no longer available|Still unavailable:/i);
+  assert.equal(toolEnds(rpc, "update_goal")[0]?.isError, false);
+  assert.equal(rpc.state.goal?.status, "complete");
 });
 
 test("RPC masks a real bash observation and intercepts a false update_goal completion", async t => {
@@ -724,11 +1189,7 @@ async function ordinaryAfterStop(rpc: Rpc) {
   writeFileSync(path.join(rpc.cwd, "evidence.txt"), "independent read");
   const requests = await rpc.run("independent prompt", ["read", "text"]);
   assert.equal(requests.length, 2);
-  // Stock Astra declares tools inside input; the local catalog fixture uses top-level tools.
-  const additional = requests[0].input.flatMap(item =>
-    item.type === "additional_tools" && Array.isArray(item.tools) ? item.tools.filter(isRecord) : []);
-  const tools = [...(requests[0].tools ?? []), ...additional];
-  assert.deepEqual(goalTools({ ...requests[0], tools }), ["create_goal"]);
+  assert.deepEqual(goalTools(requests[0]), ["create_goal"]);
   assert.equal(lastOutput(requests[1]), "independent read");
   assert.equal(rpc.settlements.length, 2);
   assert.equal(rpc.settlements[1].aborted, false);

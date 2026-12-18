@@ -5,10 +5,103 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
-  resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveVirtualModelLimits, stripJsonComments,
+  isOwnedVirtual, resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveEffectiveThresholds,
+  resolveVirtualModelLimits, stripJsonComments,
 } from "../src/state/pi-config.ts";
 
 const id = "gpt-6.3-astra";
+const physical = { api: "openai-responses", provider: "openai", id, contextWindow: 1_000_000 } as const;
+const virtual = { ...physical, api: "pi-virtual", id: `${id}-persistent` } as const;
+const auto = { wavesDisabled: false, waveContextPct: "auto" } as const;
+
+test("virtual reserve divergence is explicit for both owned Astra aliases only", () => {
+  for (const provider of ["openai", "openai-codex"]) {
+    const model = { ...virtual, provider };
+    const physicalKey = `${provider}/${id}`;
+    const virtualKey = `${physicalKey}-persistent`;
+    const modelOverrides: Record<string, unknown> = {};
+    const settings = { compaction: { reserveTokens: 400000, modelOverrides } };
+    const resolve = () => resolveEffectiveThresholds(settings, model, undefined, auto);
+    assert.ok(isOwnedVirtual(model));
+    assert.equal(resolve().overrideMismatch, null);
+    for (const reserveTokens of [-1, "0", 1.1, null, 2 ** 53]) {
+      modelOverrides[physicalKey] = { reserveTokens };
+      assert.equal(resolve().overrideMismatch, null);
+    }
+    modelOverrides[physicalKey] = { reserveTokens: 0 };
+    assert.deepEqual(resolve().overrideMismatch, {
+      physicalKey, virtualKey, physicalReserveTokens: 0, virtualReserveTokens: 400000,
+    });
+    assert.equal(resolve().waveThresholdTokens, 510000);
+    for (const other of [{ ...model, api: physical.api }, { ...model, id: "other-persistent" },
+      { ...model, provider: "other" }, { ...physical, provider }]) {
+      assert.equal(isOwnedVirtual(other), false);
+      assert.equal(resolveEffectiveThresholds(settings, other).overrideMismatch, null);
+    }
+    modelOverrides[virtualKey] = { reserveTokens: 0 };
+    assert.equal(resolve().overrideMismatch, null);
+    assert.equal(resolve().waveThresholdTokens, 850000);
+  }
+});
+
+test("fixed thresholds match the live floating point predicate at its first true integer", () => {
+  for (const [pct, window, expected] of [[29, 1e6, 290001], [58, 1e6, 580001], [75, 101, 76],
+    [1, 1, 1], [100, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER], [75, 1e18, null], [29, 2.5, null]] as const) {
+    const t = resolveEffectiveThresholds({}, { ...physical, contextWindow: window }, undefined, { ...auto, waveContextPct: pct });
+    assert.equal(t.waveMode, "fixed");
+    assert.equal(t.wavePct, pct);
+    assert.equal(t.waveThresholdTokens, expected);
+    if (expected !== null) {
+      assert.ok(expected / window * 100 >= pct);
+      assert.ok((expected - 1) / window * 100 < pct);
+    }
+  }
+  const manual = resolveEffectiveThresholds({}, physical, undefined, { ...auto, wavesDisabled: true });
+  assert.deepEqual([manual.waveMode, manual.waveThresholdTokens], ["manual", null]);
+});
+
+test("compact status preserves the raw strict boundary, invalid settings and unknown usage", () => {
+  for (const [reserveTokens, status, threshold] of [[0, "ready", 1e6], [1e6, "ready", 0], [1e6 + 1, "always", -1]] as const) {
+    const t = resolveEffectiveThresholds({ compaction: { reserveTokens } }, physical, { tokens: 0 }, auto);
+    assert.deepEqual([t.tokensUsed, t.compactStatus, t.compactThresholdTokens], [0, status, threshold]);
+  }
+  const key = `openai/${id}`;
+  const bad = [-1, null, 1.5, 2 ** 53, NaN, "2"];
+  const invalid = [null, [], false, ...bad.flatMap(v => [{ reserveTokens: v }, { keepRecentTokens: v }])];
+  for (const entry of invalid) {
+    const compactions = [{ modelOverrides: { [key]: entry } }];
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      compactions.push({ ...entry, modelOverrides: { [key]: { reserveTokens: 0 } } });
+    }
+    for (const compaction of compactions) {
+      const t = resolveEffectiveThresholds({ compaction: { ...compaction, enabled: false } }, physical);
+      assert.deepEqual([t.compactStatus, t.compactThresholdTokens], ["invalid", null]);
+    }
+  }
+  const off = resolveEffectiveThresholds({ compaction: { enabled: false } });
+  assert.deepEqual([off.compactStatus, off.compactThresholdTokens], ["off", null]);
+  for (const n of [NaN, -1, Infinity]) {
+    const t = resolveEffectiveThresholds({}, { ...physical, contextWindow: n }, { contextWindow: n, tokens: n });
+    assert.deepEqual([t.tokensUsed, t.effectiveContextWindow, t.compactStatus, t.compactThresholdTokens], [null, null, "unknown", null]);
+  }
+});
+
+test("window provenance separates confirmed switches from catalog-only and observed virtual routes", () => {
+  const usage = { contextWindow: 128000, tokens: 100 };
+  for (const model of [physical, { ...virtual, contextWindow: 272000 }]) {
+    const t = resolveEffectiveThresholds({}, model, usage, auto, { resolvedPhysicalWindow: 1e6 });
+    assert.deepEqual([t.windowSource, t.windowDiverged, t.usageContextWindow, t.effectiveContextWindow], ["confirmed", true, 128000, 1e6]);
+  }
+  const router = { ...virtual, id: "router" };
+  const read = (contextWindow: number, hasObservedRoute = false) => resolveEffectiveThresholds(
+    { compaction: { reserveTokens: 0 } }, router, { contextWindow }, auto, { resolvedPhysicalWindow: 42, hasObservedRoute });
+  assert.equal(read(1e6).windowSource, "catalog-virtual");
+  assert.equal(read(1e6, true).windowSource, "observed-virtual");
+  assert.equal(read(0, true).windowSource, "catalog-virtual");
+  const routed = read(128000);
+  assert.deepEqual([routed.windowSource, routed.waveThresholdTokens, routed.compactThresholdTokens], ["observed-virtual", 108800, 128000]);
+});
+
 const stock = { contextWindow: 272000, maxTokens: 128000, input: ["text", "image"] };
 const custom = { contextWindow: 128000, maxTokens: 16384, input: ["text"] };
 

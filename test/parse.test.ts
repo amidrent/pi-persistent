@@ -3,9 +3,9 @@ import test from "node:test";
 import { parseDuration, parseGoal, parsePersist, parseTokens } from "../src/state/parse.ts";
 import {
   activeWallSec, effectiveVerifyDeadlineMs, hardLimit, isValidMaskedLogRef, normalizeMaskedLogRef,
-  remainingWallMs, restoreFromBranch, SessionState,
+  isValidContractAnchor, remainingWallMs, restoreContractAnchor, restoreFromBranch, SessionState,
 } from "../src/state/store.ts";
-import { STATE_TYPE, WAVE_SOURCE } from "../src/types.ts";
+import { CONTRACT_ANCHOR_TYPE, STATE_TYPE, WAVE_SOURCE } from "../src/types.ts";
 
 function request(text: string) {
   const parsed = parseGoal(text);
@@ -129,6 +129,27 @@ test("goal ownership transfers to manual and survives clear, replacement or comp
   state.create(request("--persistent last"));
   state.clear();
   assert.equal(state.persistent.enabled, false);
+});
+
+test("anchor recovery requires exact own fields and the latest matching branch identity", () => {
+  const data = { version: 1, goalId: "g", compactionId: "c", digest: "d", content: "я🛠".repeat(17000) };
+  const custom = { type: "custom", customType: CONTRACT_ANCHOR_TYPE, data };
+  const bad: unknown[] = [null, {}, [], { ...data, version: 2 }, { ...data, extra: 1 }, { ...data, [Symbol()]: true }];
+  for (const key of ["goalId", "compactionId", "digest", "content"]) {
+    for (const value of [undefined, "", 3, "bad\0text"]) bad.push({ ...data, [key]: value });
+    const missing = { ...data };
+    Reflect.deleteProperty(missing, key);
+    bad.push(missing, Object.assign(Object.create(data), missing, { other: "untrusted" }));
+  }
+  assert.ok(isValidContractAnchor(data));
+  bad.forEach(value => assert.equal(isValidContractAnchor(value), false));
+  const stale = [null, { ...custom, type: "custom_message" }, { ...custom, customType: STATE_TYPE },
+    ...bad.map(data => ({ ...custom, data })), ...["goalId", "compactionId", "digest"].map(key =>
+      ({ ...custom, data: { ...data, [key]: "other", content: "stale" } }))];
+  assert.equal(restoreContractAnchor(stale, "g", "c", "d"), undefined);
+  const branch = [{ ...custom, data: { ...data, content: "older" } }, custom, ...stale];
+  assert.deepEqual(restoreContractAnchor(branch, "g", "c", "d"), data);
+  assert.equal(restoreFromBranch({ getBranch: () => branch }), undefined);
 });
 
 test("branch scan skips malformed JSONL entries and recovers a wave without a custom write", () => {

@@ -4,7 +4,8 @@ import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionContext, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
 import { SessionState } from "../src/state/store.ts";
 import { EVENT_TYPE } from "../src/types.ts";
-import { describeGoal, registerRenderer, updateStatusBar } from "../src/ui/render.ts";
+import { resolveEffectiveThresholds } from "../src/state/pi-config.ts";
+import { describeGoal, formatOverrideWarning, formatThresholdHud, registerRenderer, updateStatusBar } from "../src/ui/render.ts";
 
 const now = Date.UTC(2026, 0, 1);
 const objective = "\x1b[31mInspect\x1b[0m\tfiles\x07";
@@ -26,6 +27,44 @@ test("goal status reports idle, capped, unlimited and manual waves with clean te
   goal.wavesDisabled = true;
   state.data.statusBarEnabled = false;
   assert.match(describeGoal(state.data), /Wave manual · 2 turns here.*\nStatus bar off$/);
+});
+
+test("threshold HUD preserves legacy goal lines, honest provenance and compaction states", () => {
+  const state = new SessionState();
+  const model = { api: "openai-responses", provider: "openai", id: "astra", contextWindow: 1e6 } as const;
+  const unknown = resolveEffectiveThresholds({}, undefined);
+  assert.equal(describeGoal(state.data, unknown), "No goal is set. Use /goal [options] <objective>.\n" +
+    "Context unknown/unknown · Pi compact unknown\nStatus bar on");
+  const goal = state.create({ objective: "check", config: {} });
+  const settings = { compaction: { reserveTokens: 200000 } };
+  const thresholds = resolveEffectiveThresholds(settings, model, { tokens: 384000 }, goal);
+  const hud = "Context 384K/1M · Wave >=680K (auto) · Pi compact >800K";
+  assert.equal(formatThresholdHud(thresholds, goal), hud);
+  assert.equal(describeGoal(state.data, thresholds), describeGoal(state.data).replace("Status bar", hud + "\nStatus bar"));
+  const show = (compaction: unknown, contextWindow = 1e6) => formatThresholdHud(
+    resolveEffectiveThresholds({ compaction }, { ...model, contextWindow }, { tokens: 16384 }, goal), goal);
+  assert.equal(show({ reserveTokens: 1e6 }), "Context 16.4K/1M · Wave >=750K (auto) · Pi compact >0");
+  assert.match(show({ reserveTokens: 1e6 }, 128000), /Pi compact always \(reserve 1M > window 128K\)/);
+  assert.match(show({ reserveTokens: 1_000_001 }), /Pi compact always \(reserve 1000001 > window 1000000\)/);
+  assert.match(show({ reserveTokens: -1 }), /\(auto, fallback\) · Pi compact invalid \(check settings.json\)/);
+  assert.match(show({ enabled: false }), /Pi compact off$/);
+  assert.match(show({}, 0), /Wave auto \(unknown\) · Pi compact unknown/);
+  goal.waveContextPct = 29;
+  assert.match(show({}), /Wave >=29% \(~290K\)/);
+  assert.match(show({}, 1e18), /Wave >=29% · Pi compact/);
+  goal.wavesDisabled = true;
+  assert.match(show({}), /Wave manual/);
+  const mismatch = { virtualKey: "openai/example", physicalKey: "openai/physical", physicalReserveTokens: 0, virtualReserveTokens: 200000 };
+  assert.ok(formatOverrideWarning(mismatch).includes('"openai/example": { "reserveTokens": 0 }'));
+});
+
+test("fixed percentage wave estimates label both catalog and observed router windows", () => {
+  const goal = new SessionState().create({ objective: "check", config: { waveContextPct: 75 } });
+  const router = { api: "pi-virtual", provider: "other", id: "router", contextWindow: 1e6 };
+  const show = (contextWindow: number) => formatThresholdHud(
+    resolveEffectiveThresholds({}, router, { contextWindow }, goal), goal);
+  assert.match(show(1e6), /Wave >=75% \(~750K\) \(catalog\) · Pi compact/);
+  assert.match(show(128000), /Wave >=75% \(~96K\) \(observed\) · Pi compact/);
 });
 
 test("goal status distinguishes a blocker from verification, a budget limit and a scheduled retry", () => {

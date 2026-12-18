@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0 — 2026-12-18
+
+- Show context usage, the wave trigger and Pi's compaction boundary in `/goal status` and `/persist status`. Warn once when a physical Astra reserve override differs from the selected persistent alias.
+- Save a frozen `<goal_contract>` at native compaction. Restore it on the same branch after reload, restart, fork or tree navigation, after any hidden guards identifying that compaction. Warn if disk writes fail.
+- Retry HTTP 502/503/504, transient availability errors and interrupted Responses streams through the existing bounded quota backoff, after Pi's own retries.
+- Let `update_goal` record a concrete external blocker. Stop unchanged text-only loops even when replies are rephrased, and restore missing goal tools before the next request.
+- Give a successful final `update_goal` one evidence reply at a turn or context boundary when safe, including on the last wave. Thanks to [spgsroot](https://github.com/spgsroot) for spotting the premature wave-cap rotation in [PR #1](https://github.com/amidrent/pi-persistent/pull/1).
+- Require Pi peers >=1.10.0 and TypeBox >=1.0.0. Support tests with non-executable temporary storage, pin TAP on Node 22 and 24, and add CI and isolated npm trusted publishing.
+
 ## 1.1.1 — 2026-12-18
 
 - Keep Pi's structured shell results intact when shortening text. Leave reads, nested calls and other structured results alone.

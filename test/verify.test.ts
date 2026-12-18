@@ -10,6 +10,7 @@ import { computeWorkspaceFingerprint } from "../src/verify/fingerprint.ts";
 import { errorHash, normalizeErrorTail, outputTail, turnDigest } from "../src/verify/normalize.ts";
 import { runVerification } from "../src/verify/runner.ts";
 import { SessionState } from "../src/state/store.ts";
+import { createExecutableShim, findExecutableRoot } from "./exec-shim.ts";
 
 function workspace(t: TestContext) {
   const parent = mkdtempSync(path.join(os.tmpdir(), "verify-"));
@@ -19,7 +20,7 @@ function workspace(t: TestContext) {
   const file = (name: string) => path.join(cwd, name);
   const write = (name: string, data: string) => writeFileSync(file(name), data);
   const git = (...args: string[]) => execFileSync("git", args, { cwd, stdio: "pipe" });
-  return { cwd, parent, file, write, git };
+  return { cwd, file, write, git };
 }
 
 function config(verifyCmds: string[], deliverables: string[] = [], verifyTimeoutSec = 10) {
@@ -216,33 +217,38 @@ test("bounded output retains the final UTF-8 tail across stdout and stderr flood
   assert.equal(outputTail("line\n".repeat(100)).split("\n").length, 40);
 });
 
+test("findExecutableRoot falls back past EACCES and stops at the first executable candidate", () => {
+  const attempts: string[] = [];
+  const root = findExecutableRoot(["noexec", "writable", "other"], candidate => {
+    attempts.push(candidate);
+    if (candidate === "noexec") throw Object.assign(new Error("spawn EACCES"), { code: "EACCES" });
+  });
+  assert.equal(root, "writable");
+  assert.deepEqual(attempts, ["noexec", "writable"]);
+});
+
+test("findExecutableRoot diagnoses all failed roots instead of skipping", t => {
+  const { file } = workspace(t);
+  assert.throws(() => findExecutableRoot([file("missing-a"), file("missing-b")]),
+    /No executable root available.*missing-a.*ENOENT.*missing-b.*ENOENT/);
+});
+
 test("slow pre-command git probe consumes the same absolute deadline and prevents commands", async t => {
-  const { cwd, file, parent } = workspace(t);
-  const bin = path.join(parent, "bin");
-  mkdirSync(bin);
-  writeFileSync(path.join(bin, "git"), "#!/bin/sh\nexec sleep 10\n", { mode: 0o700 });
-  const original = process.env.PATH;
-  process.env.PATH = bin + path.delimiter + original;
-  try {
-    const start = Date.now();
-    const result = await runVerification(config(["touch ran"], [], 0.15), cwd);
-    assert.equal(result.passed, false);
-    assert.equal(result.timedOut, true);
-    assert.equal(result.exitCode, 124);
-    assert.equal(result.failedCommand, null);
-    assert.equal(existsSync(file("ran")), false);
-    assert.ok(Date.now() - start < 2000);
-  } finally {
-    process.env.PATH = original;
-  }
+  const { cwd, file } = workspace(t);
+  createExecutableShim(t, "git", "#!/bin/sh\nexec sleep 10\n");
+  const start = Date.now();
+  const result = await runVerification(config(["touch ran"], [], 0.15), cwd);
+  assert.equal(result.passed, false);
+  assert.equal(result.timedOut, true);
+  assert.equal(result.exitCode, 124);
+  assert.equal(result.failedCommand, null);
+  assert.equal(existsSync(file("ran")), false);
+  assert.ok(Date.now() - start < 2000);
 });
 
 test("expired absolute deadlines start neither the git probe nor a verification command", async t => {
   const { cwd, file } = workspace(t);
-  const original = process.env.PATH;
-  t.after(() => { process.env.PATH = original; });
-  writeFileSync(file("git"), "#!/bin/sh\ntouch probed\nexit 128\n", { mode: 0o700 });
-  process.env.PATH = cwd + path.delimiter + original;
+  createExecutableShim(t, "git", "#!/bin/sh\ntouch probed\nexit 128\n");
   for (const deadlineMs of [Date.now() - 1, Date.now()]) {
     const result = await runVerification(config(["touch ran"]), cwd, { deadlineMs });
     assert.equal(result.timedOut, true);

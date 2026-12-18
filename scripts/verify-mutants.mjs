@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { findExecutableRoot, probeExecutableRoot } from "../test/exec-shim.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const afterCheck = `    const afterCheck = hardLimit(goal);
@@ -65,14 +68,42 @@ const mutants = [
     from: "result.passed && !hasProvenWorkspaceChange(goal, result)",
     to: "result.passed && !hasProvenWorkspaceChange(goal, result) && Boolean(0)",
   },
+  {
+    id: "M11", file: "src/state/pi-config.ts", test: "pi-config", name: "virtual reserve divergence is explicit",
+    from: "overrideMismatch: mismatch(model, overrides, reserveTokens)",
+    to: "overrideMismatch: Boolean(0) ? mismatch(model, overrides, reserveTokens) : null",
+  },
+  {
+    id: "M12", file: "src/harness/loop.ts", test: "loop", name: "durable anchor survives reload and resume",
+    from: "const restored = restoreContractAnchor(ctx.sessionManager.getBranch(), goal.id, compaction.id, summaryDigest);",
+    to: "const restored = Boolean(0) ? restoreContractAnchor(ctx.sessionManager.getBranch(), goal.id, compaction.id, summaryDigest) : undefined;",
+  },
+  {
+    id: "M13", file: "src/harness/loop.ts", test: "loop", name: "transient HTTP and stream failures enter bounded idle backoff",
+    from: "if (!rateLimited(this.lastStatus, error))",
+    to: `if (!rateLimited(this.lastStatus, error) || [502, 503, 504].includes(this.lastStatus ?? 0) ||
+        /stream ended before a terminal response event/i.test(error))`,
+  },
+  {
+    id: "M14", file: "src/harness/loop.ts", test: "loop", name: "successful final update_goal at turn 15",
+    from: "if (!this.canDeferWaveForReply(goal, ctx, event)) return true;",
+    to: "if (!this.canDeferWaveForReply(goal, ctx, event) || Boolean(1)) return true;",
+  },
+  {
+    id: "M15", file: "src/harness/loop.ts", test: "loop", name: "pending block settles once without running checks",
+    from: "const reason = this.consumePendingBlock(goal);",
+    to: "const reason = Boolean(0) ? this.consumePendingBlock(goal) : undefined;",
+  },
 ];
 
 function copyRepository(dir) {
   const ignored = new Set([".git", ".scratch", "node_modules", "dist-test"]);
-  cpSync(root, dir, {
-    recursive: true,
-    filter: source => !ignored.has(path.relative(root, source).split(path.sep)[0]),
-  });
+  // Copy siblings individually: cpSync rejects a root-to-descendant copy
+  // before evaluating its filter when the sandbox is under .scratch.
+  for (const entry of readdirSync(root)) {
+    if (ignored.has(entry)) continue;
+    cpSync(path.join(root, entry), path.join(dir, entry), { recursive: true });
+  }
   // Reuse installed peers without downloading packages or writing through a
   // symlink to any source, compiled test or build cache.
   symlinkSync(realpathSync(path.join(root, "node_modules")), path.join(dir, "node_modules"), "dir");
@@ -129,12 +160,27 @@ function verify(dir, mutant) {
   }
 }
 
-const sandbox = realpathSync(mkdtempSync(path.join(os.tmpdir(), "pi-persistent-mutants-")));
+function verifyAll(base) {
+  const sandbox = mkdtempSync(path.join(realpathSync(base), "pi-persistent-mutants-"));
+  try {
+    copyRepository(sandbox);
+    baseline(sandbox);
+    for (const mutant of mutants) verify(sandbox, mutant);
+    console.log(`Mutants killed: ${mutants.length}/${mutants.length}`);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+}
+
+const scratch = path.join(root, ".scratch");
+let createdScratch = false;
 try {
-  copyRepository(sandbox);
-  baseline(sandbox);
-  for (const mutant of mutants) verify(sandbox, mutant);
-  console.log(`Mutants killed: ${mutants.length}/${mutants.length}`);
+  const base = findExecutableRoot([os.tmpdir(), path.dirname(root), scratch], candidate => {
+    if (candidate === scratch) createdScratch = mkdirSync(scratch, { recursive: true, mode: 0o700 }) !== undefined;
+    probeExecutableRoot(candidate);
+  });
+  if (base === scratch) console.log("Using executable .scratch sandbox");
+  verifyAll(base);
 } finally {
-  rmSync(sandbox, { recursive: true, force: true });
+  if (createdScratch && !readdirSync(scratch).length) rmdirSync(scratch);
 }

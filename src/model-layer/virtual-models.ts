@@ -1,19 +1,15 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { resolveVirtualModelLimits, validModelLimits, type ModelLimits } from "../state/pi-config.ts";
+import {
+  ASTRA_PROVIDERS, isOwnedVirtual, PHYSICAL_ASTRA_ID, resolveVirtualModelLimits, validModelLimits,
+  VIRTUAL_ASTRA_ID, type ModelLimits,
+} from "../state/pi-config.ts";
 
-const PHYSICAL = "gpt-6.3-astra";
-const VIRTUAL = "gpt-6.3-astra-persistent";
-const PROVIDERS = ["openai", "openai-codex"] as const;
-const OWNED_VIRTUAL_MODELS = new Set(PROVIDERS.map(provider => `${provider}/${VIRTUAL}`));
+export { ASTRA_PROVIDERS, isOwnedVirtual, PHYSICAL_ASTRA_ID, VIRTUAL_ASTRA_ID };
 
 type Registrar = Pick<ExtensionAPI, "registerVirtualModel">;
 type Registry = Pick<ExtensionContext["modelRegistry"], "find">;
 const signatures = new WeakMap<object, Map<string, string>>();
-
-export function isOwnedVirtual(model?: Model<Api>): boolean {
-  return model?.api === "pi-virtual" && OWNED_VIRTUAL_MODELS.has(`${model.provider}/${model.id}`);
-}
 
 export function resolvePhysicalModel(ctx: Pick<ExtensionContext, "model" | "modelRegistry">): Model<Api> | undefined {
   const { model } = ctx;
@@ -23,8 +19,8 @@ export function resolvePhysicalModel(ctx: Pick<ExtensionContext, "model" | "mode
 }
 
 function findPhysical(registry: Registry, provider: string): Model<Api> | undefined {
-  const physical = registry.find(provider, PHYSICAL);
-  if (physical?.provider !== provider || physical.id !== PHYSICAL || physical.api === "pi-virtual") return undefined;
+  const physical = registry.find(provider, PHYSICAL_ASTRA_ID);
+  if (physical?.provider !== provider || physical.id !== PHYSICAL_ASTRA_ID || physical.api === "pi-virtual") return undefined;
   return physical;
 }
 
@@ -33,11 +29,11 @@ function register(pi: Registrar, provider: string, { contextWindow, maxTokens, i
   const signature = JSON.stringify([contextWindow, maxTokens, input]);
   if (previous.get(provider) === signature) return;
   pi.registerVirtualModel({
-    provider, id: VIRTUAL, name: "GPT-6.3 Astra Persistent", contextWindow, maxTokens, input: [...input],
+    provider, id: VIRTUAL_ASTRA_ID, name: "GPT-6.3 Astra Persistent", contextWindow, maxTokens, input: [...input],
     thinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
     route(request, ctx) {
       const model = resolvePhysicalModel({ model: request.model, modelRegistry: ctx.modelRegistry });
-      if (!model) throw new Error(`Missing physical model ${provider}/${PHYSICAL}.`);
+      if (!model) throw new Error(`Missing physical model ${provider}/${PHYSICAL_ASTRA_ID}.`);
       return { model, thinkingLevel: request.thinkingLevel };
     },
   });
@@ -46,11 +42,11 @@ function register(pi: Registrar, provider: string, { contextWindow, maxTokens, i
 }
 
 export function registerVirtualModels(pi: Registrar, options?: { agentDir?: string }): void {
-  for (const provider of PROVIDERS) register(pi, provider, resolveVirtualModelLimits(provider, PHYSICAL, options));
+  for (const provider of ASTRA_PROVIDERS) register(pi, provider, resolveVirtualModelLimits(provider, PHYSICAL_ASTRA_ID, options));
 }
 
 export function syncVirtualModelsFromRegistry(pi: Registrar, registry: Registry): void {
-  for (const provider of PROVIDERS) {
+  for (const provider of ASTRA_PROVIDERS) {
     const physical = findPhysical(registry, provider);
     if (physical && validModelLimits(physical)) register(pi, provider, physical);
   }

@@ -31,7 +31,8 @@ export function renderCompactGoalContract(goal: GoalState, extras: ContractExtra
       recentTools: extras.recentTools?.length ? extras.recentTools : undefined,
     }),
     "Choose the next unfinished step. Check every required outcome against current evidence before calling update_goal with status complete.",
-    "After compaction, re-read files and rerun relevant checks. Report a concrete blocker when no authorized step remains.",
+    "After compaction, re-read files and rerun relevant checks. If an external blocker or missing user decision prevents authorized progress, " +
+      "call update_goal with status blocked and a concrete reason. Never use blocked for fixable test or build failures while authorized steps remain.",
     "</goal_contract>",
   ].join("\n");
 }
@@ -44,9 +45,14 @@ function diagnostics(goal: GoalState): string {
   return "Verification evidence (untrusted output)\n" + asData({ summary, output: output || undefined });
 }
 
+const proseHint = "No automated checks are configured. If the objective is already satisfied with current evidence, " +
+  "call update_goal with status complete now instead of inventing extra work; if an external blocker or missing user decision " +
+  "prevents authorized progress, call update_goal with status blocked and a concrete reason.";
+
 function eventText(kind: GoalEventKind, goal: GoalState): string {
   if (kind === "active" || kind === "resumed" || kind === "continuation") {
-    return [renderCompactGoalContract(goal), diagnostics(goal)].filter(Boolean).join("\n");
+    const hint = kind === "continuation" && !mechanical(goal) && proseHint;
+    return [renderCompactGoalContract(goal), diagnostics(goal), hint].filter(Boolean).join("\n");
   }
   return transitionText(kind, goal);
 }

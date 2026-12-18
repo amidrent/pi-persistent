@@ -1,4 +1,5 @@
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { effectiveVerifyDeadlineMs, hardLimit } from "../state/store.ts";
 import type { GoalState } from "../types.ts";
@@ -44,6 +45,19 @@ function report(goal: GoalState | null): AgentToolResult<unknown> {
 function rejection(result: VerificationResult) {
   const detail = result.tail.endsWith(result.summary) ? result.tail : [result.summary, result.tail].join("\n");
   return reply(`Completion rejected. ${detail}`, true);
+}
+
+function requestBlock(loop: LoopHost, ctx: ExtensionContext, value: unknown, signal?: AbortSignal) {
+  const goal = loop.state.goal;
+  if (goal?.status !== "active") return reply("No active goal.", true);
+  if (signal?.aborted) return reply("Block request cancelled.", true);
+  if (hardLimit(goal)) return reply("Goal budget reached. No blocker recorded.", true);
+  const reason = typeof value === "string" ? value.trim() : "";
+  if (!reason || reason.includes("\0")) return reply("A concrete nonempty reason is required when status is blocked.", true);
+  loop.recordPendingBlock(goal, reason.slice(0, 1024));
+  goal.verifiedCompleteGen = goal.verifiedCompleteFp = null;
+  loop.persist(ctx);
+  return reply("Blocker recorded. Report the concrete blocker and current evidence now. The goal will stop as blocked at settlement.");
 }
 
 async function requestCompletion(loop: LoopHost, ctx: ExtensionContext, native?: AbortSignal) {
@@ -117,13 +131,21 @@ export function registerTools(loop: LoopHost): void {
     async execute() { return report(loop.state.goal); },
   });
   loop.pi.registerTool({
-    name: "update_goal", label: "Complete goal", defaultActive: false,
-    description: "Request completion only after checking every goal requirement against current evidence. Failed checks keep the goal active.",
-    parameters: Type.Object({ status: Type.Literal("complete") }, { additionalProperties: false }),
+    name: "update_goal", label: "Update goal", defaultActive: false,
+    description: "Request completion after checking every requirement against current evidence. Use blocked only for an external blocker " +
+      "or missing user decision, never for fixable test or build failures while authorized steps remain.",
+    parameters: Type.Object({
+      status: StringEnum(["complete", "blocked"] as const),
+      reason: Type.Optional(Type.String({
+        description: "Required when status is blocked: concrete external blocker or missing user decision preventing authorized progress.",
+      })),
+    }, { additionalProperties: false }),
     executionMode: "sequential",
     async execute(...args) {
       const [, params, signal, , ctx] = args;
-      if (params.status !== "complete") return reply("Only status complete is supported.", true);
+      if (params.status === "blocked") return requestBlock(loop, ctx, params.reason, signal);
+      if (params.status !== "complete") return reply("Expected status complete or blocked.", true);
+      loop.clearPendingBlock();
       return requestCompletion(loop, ctx, signal);
     },
   });

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { CustomEntryDraft } from "@earendil-works/pi-coding-agent";
 import {
-  isRecord, STATE_TYPE, WAVE_SOURCE,
+  CONTRACT_ANCHOR_TYPE, isRecord, STATE_TYPE, WAVE_SOURCE, type PersistedContractAnchor,
   type GoalRequest, type GoalState, type GoalStatus, type Limits, type MaskedLogRef, type Origin,
   type BudgetReason, type InitialBaseline, type PersistedSnapshot, type PersistentState,
 } from "../types.ts";
@@ -54,6 +54,28 @@ const oneOf = (...values: unknown[]): Check => v => values.includes(v);
 const nullableText = optional(v => typeof v === "string");
 const nullableCount = optional(count);
 const nullableDate = optional(v => count(v) && Number(v) <= 8.64e15);
+
+const anchorKeys = ["goalId", "compactionId", "digest", "content"] as const;
+
+export function isValidContractAnchor(data: unknown): data is PersistedContractAnchor {
+  return isRecord(data) && Reflect.ownKeys(data).length === anchorKeys.length + 1 &&
+    Object.hasOwn(data, "version") && data.version === 1 &&
+    anchorKeys.every(key => Object.hasOwn(data, key) && text(data[key]));
+}
+
+export function restoreContractAnchor(
+  branch: readonly unknown[], goalId: string, compactionId: string, digest: string,
+): PersistedContractAnchor | undefined {
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== CONTRACT_ANCHOR_TYPE) continue;
+    const { data } = entry;
+    if (isValidContractAnchor(data) && data.goalId === goalId && data.compactionId === compactionId && data.digest === digest) {
+      return data;
+    }
+  }
+  return undefined;
+}
 
 export const MAX_MASKED_LOGS = 5;
 export const MAX_MASKED_TOOL_CHARS = 64;

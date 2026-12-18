@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { WireAdapter } from "../model-layer/wire.ts";
 import type { SessionState } from "../state/store.ts";
 import type { GoalEventKind, GoalState } from "../types.ts";
@@ -15,6 +16,9 @@ export interface LoopHost {
   readonly wire: Pick<WireAdapter, "allOpenAI" | "ledger">;
   pendingCreate?: PendingCreate;
   waitForQuotaIdle?: () => Promise<void> | undefined;
+  warnOverrideMismatch(ctx: ExtensionContext, model?: Model<Api>): boolean;
+  recordPendingBlock(goal: GoalState, reason: string): void;
+  clearPendingBlock(): void;
   cancelPendingCreate(): boolean;
   ownsCurrentOrPendingRun(goalId: string): boolean;
   stopActiveRun(ctx: ExtensionContext, goalId: string): boolean;

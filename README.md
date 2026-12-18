@@ -6,11 +6,11 @@ Give Pi a goal, a way to check it, and room to keep working across turns. The ex
 /goal --persistent --verify "npm test" --deliverable dist/report.json Fix the report generator and rebuild the sample report
 ```
 
-Pi runs the checks at a natural stopping point. If they fail, the next turn gets the evidence. In **1.1.1**, passing checks finish a new goal automatically only when Pi can also verify a change to the workspace or a listed deliverable. **Choose checks that cover the whole objective.**
+Pi runs the checks at a natural stopping point. If they fail, the next turn gets the evidence. Passing checks finish a new goal automatically only when Pi can also verify a change to the workspace or a listed deliverable. **Choose checks that cover the whole objective.**
 
 ## Install
 
-Use Pi 1.10.0 or later on Node.js 22.19.0 or later. The verifier uses a POSIX shell and process groups. The package uses Pi's own peer packages and has zero runtime dependencies to install separately.
+Use Pi 1.10.0 or later on Node.js 22.19.0 or later. The verifier uses a POSIX shell and process groups. The package uses Pi's own peers (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-agent-core`, `@earendil-works/pi-ai` and `@earendil-works/pi-tui` >=1.10.0, `typebox` >=1.0.0) and has zero runtime dependencies to install separately.
 
 Install from npm (indexed in the [Pi package gallery](https://pi.dev/packages)):
 
@@ -58,7 +58,7 @@ Run `pi --list-models astra` to compare the physical and virtual entries. Before
 | Control | Effect |
 | --- | --- |
 | `/persist` or `/persist on\|off` | Toggle or set mode. Off switches an owned virtual model back to physical Astra. |
-| `/persist status` | Show ownership, route, wire settings, deadline and effort history. |
+| `/persist status` | Show ownership, route, wire settings, deadline, effort history and context thresholds. |
 | `/persist deadline 8h` | Set the renewable reasoning deadline. The default is 24 hours, renewed with 12 hours remaining. |
 | `/persist wire auto\|disabled\|experimental` | Select encoding on the OpenAI API-key route. Changing this resets the remembered fallback. |
 | `--persistent-deadline 8h`, `--persistent-wire auto` | Set CLI defaults for a fresh session. Saved choices take precedence on restore. |
@@ -118,13 +118,38 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) for per-task breakdowns, cache-hit an
 | `--wave-turns 0` | No turn-count rotation by default. A positive integer rotates after that many assistant turns, not tool calls. `--max-turns` is an alias; use only one spelling. |
 | `--wave-context auto` | Rotate near Pi's compaction threshold. Use an integer from `1` to `100`, optionally followed by `%`, for a fixed percentage of the full window. |
 | `--waves 10`, `--no-waves` | Start at wave 1. Zero means unlimited waves. Disabling automatic rotation still allows manual rotation. |
-| `--no-progress 3` | Block on repeated normalized verification failures, repeated unchanged prose or empty replies. |
-| `--quota-waits 3`, `--quota-backoff 60s` | Retry quota errors from an idle timer with increasing delays capped at four times the base. Zero waits disables retries. |
+| `--no-progress 3` | Block on repeated normalized failures, repeated or empty replies, or consecutive idle text-only replies in an unchanged workspace. |
+| `--quota-waits 3`, `--quota-backoff 60s` | Retry quota and transient provider errors from idle with increasing delays capped at four times the base. Zero waits disables extension retries. |
 | `--mask-bytes 6144` | Shorten large text tool results during pursuit. Zero disables masking. |
 
-Without mechanical checks, completion requires `update_goal` after a review of the actual results. With checks, Pi captures a baseline before starting pursuit. If nothing changed or the baseline is incomplete, use `update_goal` after confirming the objective is satisfied. The checks still have to pass. Older version 1 snapshots without a baseline retain their original completion rules.
+Without automated checks, the agent must review current evidence and call `update_goal({ status: "complete" })`. With checks, Pi captures a baseline before starting pursuit. If nothing changed or the baseline is incomplete, request completion explicitly after confirming the objective is satisfied. The checks still have to pass. Older version 1 snapshots without a baseline retain their original completion rules.
 
-Other provider errors block the goal. A reload pauses active pursuit. Resume, fork and tree navigation recover the latest valid snapshot on the selected branch.
+When a missing decision or external dependency prevents all authorized progress, the agent can call `update_goal({ status: "blocked", reason: "Dataset access requires owner approval" })`. It reports the evidence, then stops at settlement without running checks. A pending blocker is not saved across restarts. New steering or further tool work can supersede it. Fixable test or build failures are not blockers. Resume with `/goal resume` after resolving the issue.
+
+A goal without checks gets an explicit completion reminder. After one baseline reply, three more text-only settlements with an unchanged, fully observed workspace block by default, even if rephrased across waves. Reading files or other tool work resets this idle counter. Repeated and empty replies share a separate counter.
+
+### Reading the thresholds
+
+Both status commands show the effective context window and compaction boundary, even without a goal. With a goal, the line also shows its wave trigger:
+
+```text
+Context 384K/1M · Wave >=510K (auto) · Pi compact >600K
+```
+
+The wave threshold is inclusive; Pi's compaction threshold is strict. Fixed percentages are authoritative; `~` marks rounded token estimates. `next model` separates the selected model's limits from older usage. Third-party virtual routers show `catalog` before a response and `observed` for a routed window, not a guarantee about the next request. `unknown` is distinct from `off`. For `invalid`, check global and selected-model `reserveTokens` and `keepRecentTokens` in `settings.json`.
+
+Pi looks up `compaction.modelOverrides` by **selected** model. If a physical Astra override differs from the persistent alias's effective reserve, Pi Persistent warns once per unchanged mismatch in the session and shows a matching entry to paste. Reloading starts a fresh warning cycle. To give both models the same thresholds, set both keys for the provider you use, for example:
+
+```json
+{
+  "compaction": {
+    "modelOverrides": {
+      "openai/gpt-6.3-astra": { "reserveTokens": 400000 },
+      "openai/gpt-6.3-astra-persistent": { "reserveTokens": 400000 }
+    }
+  }
+}
+```
 
 ### When a wave rotates
 
@@ -132,7 +157,13 @@ By default, a long sequence of tool calls can stay in the same wave. `auto` rota
 
 Saved goals keep their original triggers, including the 1.0.2 defaults of 15 turns and 75%. Change them on resume with `/goal resume --wave-turns 0 --wave-context auto`. This does not reset turn counts or lift exhausted budgets. To opt into the previous behavior for a new goal, pass `--wave-turns 15 --wave-context 75%`.
 
-After Pi compacts an active goal, a fixed copy of the objective, checks, deliverables, budget usage and latest verification evidence follows the retained conversation. Wave handoffs carry the same evidence. Both can include up to five recent masked-log paths and a short index of up to ten tool calls, prioritizing unresolved ones. The index contains only tool names, call IDs and statuses, never arguments or output. Recheck the files and rerun relevant checks before relying on past results.
+At the exact turn cap or a context boundary, a successful `update_goal` **last in the tool batch** gets one natural reply to report evidence if there is room before compaction. This also applies on the last wave. Hard budgets and forced rotations still win. Another tool turn or a failed settlement triggers the deferred rotation, even if compaction has since lowered usage. A final wave cannot bypass `--waves`.
+
+### Surviving compaction
+
+Native compaction saves an immutable `<goal_contract>` for an unfinished goal, including when paused. It contains the objective, checks, deliverables, budget usage and latest verification evidence. Pi Persistent injects it only during active pursuit, after retained messages and hidden guards whose `details.compactionId` identifies this boundary. A reload pauses active pursuit; use `/goal resume`. Restart, fork and `/tree` recover only the selected branch's matching anchor. A new wave supersedes it. If persistence fails, the session can still use the in-memory copy, but recovery after restart or reload is not guaranteed.
+
+Wave handoffs carry the same evidence. Both can include up to five recent masked-log paths and a short index of up to ten tool calls, prioritizing unresolved ones. The index contains only tool names, call IDs and statuses, never arguments or output. Recheck the files and rerun relevant checks before relying on past results.
 
 ### Verification and privacy
 
@@ -148,7 +179,9 @@ Use Escape or Ctrl+C in the TUI, or `/goal pause` or `/goal clear` in either int
 
 Streaming abort pauses the goal. An abort during `update_goal` reaches the verifier through Pi's native signal. Cancellation and timeouts stop the shell verifier's detached process group. Git probes stop the direct Git child; filesystem checks observe deadlines between operations.
 
-Normal autonomous continuations happen before settlement. Quota waits settle immediately and run on a cancellable timer. New input, another run, a session switch or shutdown cancels the wait. BB Stop closes the RPC session. In standalone Pi 1.10.0 RPC, raw `abort` alone does not signal an already running natural-yield verification or idle timer. Send `/goal pause`, `/goal clear` or close stdin for those cases.
+Normal autonomous continuations happen before settlement. After Pi finishes its own retries, the goal can retry rate limits, overload, HTTP 502/503/504, transient service unavailability and Responses streams that ended before a terminal event. They share the `--quota-waits` allowance. Permanent 400/401/403/404 errors block rather than enter backoff, apart from the single confirmed effort fallback above.
+
+Backoff waits settle immediately and run on a cancellable timer. New input, another run, a session switch or shutdown cancels the wait. BB Stop closes the RPC session. In standalone Pi 1.10.0 RPC, raw `abort` alone does not signal an already running natural-yield verification or idle timer. Send `/goal pause`, `/goal clear` or close stdin for those cases.
 
 ## Development
 
@@ -166,6 +199,14 @@ npm run check
 npm run test:mutants
 ```
 
-The load check intentionally searches for a nonexistent model. The mutation runner uses a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. See the [1.1 specification](docs/SPEC_V1_1.md) and [implementation tickets](docs/TICKETS_V1_1.md) for the original seven mutations and acceptance criteria. The 1.1.1 suite adds mutations for structured shell results, wall-limit precedence and zero-edit completion.
+The load check intentionally searches for a nonexistent model. The mutation runner checks 15 mutations in a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. Tests use TAP on Node 22 and 24 and probe alternate executable directories when `/tmp` is mounted `noexec`.
+
+### CI and publishing
+
+CI checks pushes to `main` and pull requests on Node 22 with pinned peers, the compiled tests, extension load, mutation checks and a scan of all tracked files.
+
+One-time npmjs.com setup: in the **`pi-persistent`** package settings, add a GitHub Actions trusted publisher with repository **`amidrent/pi-persistent`**, workflow filename **`release.yml`**, environment **(none)**. No registry token is needed.
+
+**Publishing a GitHub Release triggers npm publication.** The `verify` job checks the release tag against `v<package version>` and the event commit, runs the checks and rejects worktree changes. Only the separate `publish` job has OIDC write access. It checks out the verified commit afresh, checks Node 24's npm version (>=11.5.1), audits the package file list and publishes with provenance.
 
 MIT licensed. See [LICENSE](LICENSE).

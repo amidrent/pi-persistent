@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { parseGoal, parsePersist } from "../state/parse.ts";
 import type { GoalRequest, GoalState, InitialBaseline, Limits, PersistCommand } from "../types.ts";
@@ -5,7 +6,8 @@ import { VerificationInterrupted } from "../verify/deliverables.ts";
 import { computeWorkspaceFingerprint } from "../verify/fingerprint.ts";
 import { resolveRoute } from "../model-layer/wire.ts";
 import { isOwnedVirtual, resolvePhysicalModel } from "../model-layer/virtual-models.ts";
-import { describeGoal } from "../ui/render.ts";
+import { resolveEffectiveThresholds } from "../state/pi-config.ts";
+import { describeGoal, formatThresholdHud } from "../ui/render.ts";
 import type { LoopHost } from "./host.ts";
 import { mechanical } from "./prompts.ts";
 
@@ -14,6 +16,25 @@ function routeName(loop: LoopHost, ctx: ExtensionContext): string {
   if (!route) return "non-astra";
   if (route.model.api === "openai-codex-responses") return "codex";
   return route.isOAuth ? "oauth" : "sk-api";
+}
+
+function successfulResponse(message: AgentMessage): boolean {
+  return message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted";
+}
+
+function hasObservedRoute({ model, sessionManager }: ExtensionContext): boolean {
+  if (model?.api !== "pi-virtual" || isOwnedVirtual(model)) return false;
+  // Pi resolves routed limits from the current context, not compacted history.
+  if (typeof sessionManager.buildSessionProjection === "function") {
+    return sessionManager.buildSessionProjection()?.messages.some(successfulResponse) ?? false;
+  }
+  return sessionManager.getBranch().some(entry => entry.type === "message" && successfulResponse(entry.message));
+}
+
+function thresholds(loop: LoopHost, ctx: ExtensionContext) {
+  return resolveEffectiveThresholds(loop.pi.getSettings?.(), ctx.model, ctx.getContextUsage?.(), loop.state.goal, {
+    resolvedPhysicalWindow: resolvePhysicalModel(ctx)?.contextWindow, hasObservedRoute: hasObservedRoute(ctx),
+  });
 }
 
 function describePersistent(loop: LoopHost, ctx: ExtensionContext): string {
@@ -27,6 +48,7 @@ function describePersistent(loop: LoopHost, ctx: ExtensionContext): string {
     `Wire ${p.wireMode} · ${name === "sk-api" ? mode : name === "non-astra" ? "passthrough" : "disabled"}`,
     `Deadline ${p.deadlineSec}s · ${remaining}s remaining`,
     `Ledger ${ledger.baseline ?? "unpinned"} · ${ledger.updates.length} updates`,
+    formatThresholdHud(thresholds(loop, ctx), loop.state.goal),
   ].join("\n");
 }
 
@@ -68,6 +90,7 @@ async function switchPersistent(loop: LoopHost, ctx: ExtensionContext, enabled: 
 async function persistCommand(loop: LoopHost, args: string, ctx: ExtensionContext) {
   const cmd = parsePersist(args);
   if (cmd.kind === "error") return ctx.ui.notify(cmd.error, "warning");
+  if (cmd.kind === "status" || cmd.kind === "on") loop.warnOverrideMismatch(ctx);
   if (cmd.kind === "status") return ctx.ui.notify(describePersistent(loop, ctx), "info");
   if (cmd.kind === "deadline" || cmd.kind === "wire") {
     configure(loop, cmd, ctx);
@@ -174,7 +197,8 @@ async function goalCommand(loop: LoopHost, args: string, ctx: ExtensionContext):
   const cmd = parseGoal(args);
   const { state } = loop;
   if (cmd.kind === "error") return ctx.ui.notify(cmd.error, "warning");
-  if (cmd.kind === "status") return ctx.ui.notify(describeGoal(state.data), "info");
+  if (cmd.kind === "create" || cmd.kind === "status") loop.warnOverrideMismatch(ctx);
+  if (cmd.kind === "status") return ctx.ui.notify(describeGoal(state.data, thresholds(loop, ctx)), "info");
   if (cmd.kind === "statusbar") return toggleBar(loop, ctx, cmd.value);
   if (cmd.kind === "create") return create(loop, cmd.request, ctx);
   const goal = state.goal;
@@ -245,6 +269,7 @@ export function registerCommands(loop: LoopHost): void {
     handler: bindGoalCommand(loop),
   });
   pi.on("model_select", (event, ctx) => {
+    loop.warnOverrideMismatch(ctx, event.model);
     if (!isOwnedVirtual(event.model)) return;
     loop.state.setPersistent("manual");
     loop.persist(ctx);

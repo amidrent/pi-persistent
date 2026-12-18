@@ -1,25 +1,26 @@
 import { setImmediate as nextTick } from "node:timers/promises";
 import { matchesKey } from "@earendil-works/pi-tui";
-import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, Usage } from "@earendil-works/pi-ai";
 import type {
   AgentBeforeSettleEvent, BeforeAgentStartEvent, BoundaryResult, BoundaryState, CompactionEntryDraft,
   ContextEvent, ContextEventResult, ExtensionAPI, ExtensionCommandContext, ExtensionContext,
   SessionBeforeCompactEvent, SessionStartEvent, ToolCallEventResult, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
-  EVENT_TYPE, isRecord, STATE_TYPE, WAVE_SOURCE, type BudgetReason, type GoalEventKind, type GoalState, type ToolActivityEntry,
+  CONTRACT_ANCHOR_TYPE, EVENT_TYPE, isRecord, STATE_TYPE, WAVE_SOURCE, type BudgetReason, type GoalEventKind,
+  type GoalState, type PersistedContractAnchor, type ToolActivityEntry,
 } from "../types.ts";
-import { resolveAutoWaveThresholdTokens, resolveCompactionSettings } from "../state/pi-config.ts";
-import { activeWallSec, effectiveVerifyDeadlineMs, hardLimit, remainingWallMs, SessionState } from "../state/store.ts";
+import { resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveEffectiveThresholds } from "../state/pi-config.ts";
+import { activeWallSec, effectiveVerifyDeadlineMs, hardLimit, remainingWallMs, restoreContractAnchor, SessionState } from "../state/store.ts";
 import { anchorDigest } from "../model-layer/controls.ts";
 import { syncVirtualModelsFromRegistry } from "../model-layer/virtual-models.ts";
 import { isUnsupportedDisabledEffort400, WireAdapter, type RequestMeta } from "../model-layer/wire.ts";
 import { maskToolResult } from "../masking/mask.ts";
 import { VerificationInterrupted } from "../verify/deliverables.ts";
-import { computeWorkspaceFingerprint } from "../verify/fingerprint.ts";
+import { computeWorkspaceFingerprint, type Fingerprint } from "../verify/fingerprint.ts";
 import { normalizeVisibleText, turnDigest } from "../verify/normalize.ts";
 import { runVerification, type VerificationResult } from "../verify/runner.ts";
-import { updateStatusBar } from "../ui/render.ts";
+import { formatOverrideWarning, updateStatusBar } from "../ui/render.ts";
 import { applyFlags } from "./commands.ts";
 import type { LoopHost, PendingCreate, PursuitKind } from "./host.ts";
 import { branchBeforeLatestCompaction, collectToolActivity } from "./invariants.ts";
@@ -32,10 +33,16 @@ type Audit = "complete" | "failed" | "cancelled" | "limit";
 type Message = ContextEvent["messages"][number];
 interface GoalStart { goalId: string; generation: number }
 interface DeferredPursuit extends GoalStart { kind: PursuitKind; sessionId: string; detach?: () => void }
-type AtBoundary = { event: AgentBeforeSettleEvent | TurnEndEvent; ctx: Ctx; goal: GoalState };
+interface GoalContext { ctx: Ctx; goal: GoalState }
+interface AtBoundary extends GoalContext { event: AgentBeforeSettleEvent | TurnEndEvent; allowCompact?: true }
+interface AtIdle extends GoalContext { event?: never; allowCompact: false; snapshot: PassiveSnapshot }
+type Settlement = AtBoundary | AtIdle;
 interface Turn { id: string; message: AssistantMessage; requestSeq?: number }
-interface ContractAnchor { goalId: string; content: string; anchorDigest: string | null; filtered?: boolean }
-interface PreparedActivity { sessionId: string; goalId: string; tools: ToolActivityEntry[] }
+interface DeferredExternal extends GoalStart { turn: Turn; idle?: Promise<void> }
+interface PassiveSnapshot { deferred: DeferredExternal; pendingBlock?: string; hadToolWork: boolean }
+interface AuditTurn extends Turn { hadToolWork: boolean }
+interface ContractAnchor { goalId: string; compactionId: string | null; content: string; anchorDigest: string | null }
+interface PreparedCompaction { sessionId: string; goalId: string | null; unrelated: boolean; tools?: ToolActivityEntry[] }
 
 export function tokenDeltaFromUsage(usage?: Partial<Usage>): number {
   if (!usage) return 0;
@@ -55,6 +62,28 @@ function contextWaveDue(goal: GoalState, ctx: Ctx, settings: unknown): boolean {
   }
   if (usage.percent === null) return false;
   return (usage.percent ?? usage.tokens / usage.contextWindow * 100) >= goal.waveContextPct;
+}
+
+function turnsWaveDue(goal: GoalState): boolean {
+  return goal.maxTurnsPerWave > 0 && goal.turnsInWave >= goal.maxTurnsPerWave;
+}
+
+function waveBudgetExhausted(goal: GoalState): boolean {
+  return goal.maxWaves > 0 && goal.currentWave >= goal.maxWaves;
+}
+
+function hasSafeReplyHeadroom(ctx: Ctx, settings: unknown): boolean {
+  const usage = ctx.getContextUsage();
+  if (!usage || !(usage.contextWindow > 0)) return true;
+  const compaction = resolveCompactionSettings(settings, ctx.model);
+  if (!compaction.enabled) return usage.tokens == null || usage.tokens < usage.contextWindow;
+  const compactAt = usage.contextWindow - compaction.reserveTokens;
+  return compactAt > 0 && (usage.tokens == null || usage.tokens < compactAt);
+}
+
+function endsWithGoalUpdate(event: TurnEndEvent): boolean {
+  const last = event.toolResults.at(-1);
+  return last?.toolName === "update_goal" && last.isError === false;
 }
 
 function correlation(details: unknown): details is GoalStart & Record<string, unknown> {
@@ -79,12 +108,54 @@ function triggerKey({ goalId, generation }: GoalStart): string {
 
 const CANCELLED_START = "pi-persistent-cancelled-start";
 
-function isGuard(message: Message): boolean {
-  return message.role === "custom" && message.customType === "darkfactory-compaction-guard";
+const CONTRACT_TYPE = "pi-persistent-contract";
+
+function externalInput(message: Message): boolean {
+  return message.role === "user" || (message.role === "custom" &&
+    message.customType !== EVENT_TYPE && message.customType !== CONTRACT_TYPE);
 }
 
-function isContract(message?: Message): boolean {
-  return message?.role === "custom" && message.customType === "pi-persistent-contract";
+// Pi merges real extension steering and passive notes into the same preview.
+// Only the next turn or agent_settled tells us which one it was.
+function pendingInput(ctx: Ctx, event: BoundaryState) {
+  const user = ctx.hasPendingMessages();
+  const external = user || (event.context.pendingMessages?.some(externalInput) ?? false);
+  return { user, external };
+}
+
+function lostIdle(at: Settlement): boolean {
+  return at.allowCompact === false && (!at.ctx.isIdle() || at.ctx.hasPendingMessages());
+}
+
+function isForeignCompactionGuard(message: Message, compactionId: string | null): boolean {
+  return compactionId !== null && message.role === "custom" && message.display === false &&
+    message.customType !== CONTRACT_TYPE && message.customType !== EVENT_TYPE &&
+    isRecord(message.details) && message.details.compactionId === compactionId;
+}
+
+function isContract(message: Message): boolean {
+  return message.role === "custom" && message.customType === CONTRACT_TYPE;
+}
+
+// Pi can report the first entry with an equal summary in session_compact.
+// Bind to the actual projected boundary and message, not the event's entry.
+function latestCompaction(ctx: Ctx): { id: string; digest: string } | undefined {
+  const manager = ctx.sessionManager;
+  if (typeof manager.buildSessionProjection === "function") {
+    const first = manager.buildSessionProjection()?.entries[0];
+    if (first?.sourceEntry.type !== "compaction" || typeof first.sourceEntry.id !== "string") return undefined;
+    const summary = first.messages.find(m => m.role === "compactionSummary");
+    return summary ? { id: first.sourceEntry.id, digest: anchorDigest(summary) } : undefined;
+  }
+  const entries = manager.getBranch();
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry?.type !== "compaction" || typeof entry.id !== "string" || typeof entry.summary !== "string") continue;
+    const summary = { role: "compactionSummary", summary: entry.summary, tokensBefore: entry.tokensBefore,
+      timestamp: new Date(entry.timestamp).getTime() };
+    return { id: entry.id, digest: anchorDigest(summary) };
+  }
+  return undefined;
 }
 
 function summaryIndex(messages: ContextEvent["messages"]): number {
@@ -112,11 +183,12 @@ function boundaryPosition(ctx: Ctx, keep: (message: Message) => boolean): number
   return 0;
 }
 
-function contractPosition(ctx: Ctx, messages: Message[], summary: number, keep: (message: Message) => boolean): number {
-  let at = Math.min(Math.max(summary + 1, boundaryPosition(ctx, keep)), messages.length);
+function contractPosition(ctx: Ctx, messages: Message[], summary: number,
+  boundary: { keep: (message: Message) => boolean; compactionId: string | null }): number {
+  let at = Math.min(Math.max(summary + 1, boundaryPosition(ctx, boundary.keep)), messages.length);
   while (at < messages.length) {
     const message = messages[at];
-    if (message.role !== "toolResult" && !isGuard(message)) break;
+    if (message.role !== "toolResult" && !isForeignCompactionGuard(message, boundary.compactionId)) break;
     at++;
   }
   return at;
@@ -143,23 +215,32 @@ function sameRequest(meta: RequestMeta, turn: Turn | undefined, last: Turn | und
     message.api === meta.wireRoute && message.provider === meta.provider;
 }
 
+// A successful HTTP handshake can still carry a permanent API error in SSE.
+// Match status syntax, not arbitrary numbers in validation messages.
+const permanentErrors = [
+  /^(?:http(?:\/\d(?:\.\d)?)?\s+)?(?:400|401|403|404)\b/i,
+  /\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?)\s*[:=(]?\s*(?:400|401|403|404)\b|\(\s*(?:400|401|403|404)\s*\)/i,
+  /\b(?:invalid_request_error|authentication_error|permission_error|not_found_error)\b/i,
+];
+const transientErrors = [
+  /^(?:http(?:\/\d(?:\.\d)?)?\s+)?(?:502|503|504)\b/i,
+  /\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?)\s*[:=(]?\s*(?:502|503|504)\b|\(\s*(?:502|503|504)\s*\)/i,
+  /\b(?:502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b/i,
+  /stream ended before a terminal response event/i,
+  /(?:temporarily|service)[ _-]unavailable|subscription_sharing_user_unavailable/i,
+  /\bUNAVAILABLE\b/,
+];
+
 function rateLimited(status: number | null, text: string): boolean {
-  if (status === 429) return true;
-  if (status && [400, 401, 403, 404].includes(status)) return false;
-  return /\b429\b|(?:usage|rate)[ _-]limit|overloaded/i.test(text);
+  if (status !== null && [429, 502, 503, 504].includes(status)) return true;
+  if (status !== null && [400, 401, 403, 404].includes(status)) return false;
+  if (permanentErrors.some(pattern => pattern.test(text))) return false;
+  return /\b429\b|(?:usage|rate)[ _-]limit|overloaded/i.test(text) || transientErrors.some(pattern => pattern.test(text));
 }
 
 function countFailure(goal: GoalState, hash: string): void {
   goal.noProgressStreak = goal.lastErrorHash === hash ? goal.noProgressStreak + 1 : 1;
   goal.lastErrorHash = hash;
-}
-
-function countProse(goal: GoalState, fp: string, turn: Turn): void {
-  const text = normalizeVisibleText(visible(turn.message));
-  const empty = !text && !turn.message.content.some(block => block.type === "toolCall");
-  const digest = turnDigest(fp, text);
-  goal.noProgressStreak = empty || goal.lastTurnDigest === digest ? goal.noProgressStreak + 1 : 0;
-  goal.lastTurnDigest = digest;
 }
 
 function hasProvenWorkspaceChange(goal: GoalState, result: VerificationResult): boolean {
@@ -168,18 +249,6 @@ function hasProvenWorkspaceChange(goal: GoalState, result: VerificationResult): 
   const { preFp, postFp } = result;
   return preFp.complete && postFp.complete &&
     (preFp.fp !== goal.initialWorkspaceFp || postFp.fp !== goal.initialWorkspaceFp);
-}
-
-function unprovenPass(goal: GoalState, result: VerificationResult, turn: Turn): void {
-  goal.lastWorkspaceFp = result.preFp.fp;
-  goal.lastWorkspaceFpComplete = result.preFp.complete && result.postFp.complete;
-  goal.lastVerifyStatus = null;
-  goal.lastVerifyExitCode = result.exitCode;
-  goal.lastVerifySummary = "Checks passed, but no workspace or deliverable change could be proven. " +
-    "Review the objective and call update_goal with status complete if it is already satisfied.";
-  goal.lastErrorTail = goal.lastErrorHash = null;
-  goal.updatedAt = Date.now();
-  countProse(goal, result.postFp.fp, turn);
 }
 
 // Pi 1.10 RPC waits for idle before session_shutdown. Observe close only while
@@ -206,6 +275,14 @@ export class GoalLoop implements LoopHost {
   private activeTriggerKey: string | null = null;
   private readonly cancelledPendingStarts = new Set<string>();
   private deferredPursuit: DeferredPursuit | null = null;
+  private deferredExternal: DeferredExternal | null = null;
+  private passiveTimer?: ReturnType<typeof setTimeout>;
+  private pendingBlock: (GoalStart & { reason: string }) | null = null;
+  private pendingBlockSetThisTurn = false;
+  private deferredWave: (GoalStart & { wave: number }) | null = null;
+  private hadToolWorkInRun = false;
+  private idleProseStreak = 0;
+  private progressGeneration = 0;
   // Pausing cancels dispatch but retains linked mode. Keep it off the preceding run's wire.
   private isolatedWireGoalId: string | null = null;
   private internalAbort: "budget" | "stop" | null = null;
@@ -215,12 +292,72 @@ export class GoalLoop implements LoopHost {
   private lastFallbackAssistantId?: string;
   private fallbackRetriedTurnSeqs = new Set<number>();
   private postCompactContractAnchor?: ContractAnchor;
-  private preparedActivity?: PreparedActivity;
+  private preparedCompaction?: PreparedCompaction;
   private unsubscribe?: () => void;
   private rpc = false;
   private rpcClosing = false;
+  private warnedOverrideSignature: string | null = null;
 
   constructor(readonly pi: ExtensionAPI) {}
+
+  warnOverrideMismatch(ctx: Ctx, model: Model<Api> | undefined = ctx.model): boolean {
+    const { overrideMismatch: mismatch } = resolveEffectiveThresholds(this.pi.getSettings?.(), model);
+    if (!mismatch) {
+      this.warnedOverrideSignature = null;
+      return false;
+    }
+    const { virtualKey, physicalReserveTokens, virtualReserveTokens } = mismatch;
+    const signature = `${ctx.sessionManager.getSessionId()}:${virtualKey}:${physicalReserveTokens}:${virtualReserveTokens}`;
+    if (this.warnedOverrideSignature === signature) return false;
+    this.warnedOverrideSignature = signature;
+    ctx.ui.notify(formatOverrideWarning(mismatch), "warning");
+    return true;
+  }
+
+  recordPendingBlock(goal: GoalState, reason: string): void {
+    this.syncGeneration();
+    this.pendingBlock = { goalId: goal.id, generation: this.state.goalGeneration, reason };
+    this.pendingBlockSetThisTurn = true;
+  }
+
+  clearPendingBlock(): void {
+    this.pendingBlock = null;
+    this.pendingBlockSetThisTurn = false;
+  }
+
+  private matchesGoal(goal: GoalState, marker: GoalStart): boolean {
+    return marker.goalId === goal.id && marker.generation === goal.generation && marker.generation === this.state.goalGeneration;
+  }
+
+  private hasPendingBlock(goal: GoalState): boolean {
+    if (this.pendingBlock && !this.matchesGoal(goal, this.pendingBlock)) this.clearPendingBlock();
+    return this.pendingBlock !== null;
+  }
+
+  private consumePendingBlock(goal: GoalState): string | undefined {
+    if (!this.hasPendingBlock(goal)) return undefined;
+    const reason = this.pendingBlock?.reason;
+    this.clearPendingBlock();
+    return reason;
+  }
+
+  private discardPendingSettlement(): void {
+    this.deferredExternal = null;
+    this.clearPendingBlock();
+  }
+
+  private resetProgress(): void {
+    this.discardPendingSettlement();
+    this.deferredWave = null;
+    this.hadToolWorkInRun = false;
+    this.idleProseStreak = 0;
+  }
+
+  private syncGeneration(): void {
+    if (this.progressGeneration === this.state.goalGeneration) return;
+    this.progressGeneration = this.state.goalGeneration;
+    this.resetProgress();
+  }
 
   cancelPendingCreate(): boolean {
     const pending = this.pendingCreate;
@@ -242,6 +379,8 @@ export class GoalLoop implements LoopHost {
   }
 
   private resetRun(): void {
+    this.discardPendingSettlement();
+    this.hadToolWorkInRun = false;
     this.runOwner = "none";
     this.activeGoalThisTurnId = null;
     this.pendingGoalStart = null;
@@ -278,6 +417,7 @@ export class GoalLoop implements LoopHost {
   }
 
   stopActiveRun(ctx: Ctx, goalId: string): boolean {
+    this.cancelPassive();
     if (this.deferredPursuit?.goalId === goalId) this.clearDeferred();
     const idle = ctx.isIdle();
     if (!idle && (!this.ownsCurrentOrPendingRun(goalId) || this.internalAbort !== null)) return false;
@@ -301,6 +441,7 @@ export class GoalLoop implements LoopHost {
   }
 
   private sync(ctx: Ctx): void {
+    this.syncGeneration();
     const goal = this.state.goal;
     if (this.pendingCreate && this.pendingCreate.generation !== this.state.goalGeneration) this.cancelPendingCreate();
     if (goal?.id !== this.postCompactContractAnchor?.goalId || goal?.status === "complete") {
@@ -382,6 +523,8 @@ export class GoalLoop implements LoopHost {
   }
 
   private beforeAgentStart(event: BeforeAgentStartEvent, ctx: Ctx): void {
+    this.cancelPassive();
+    this.cancelOperation();
     const start = pursuitTrigger(event);
     this.pendingGoalStart = null;
     if (start && !this.validTrigger(ctx, start)) {
@@ -398,6 +541,8 @@ export class GoalLoop implements LoopHost {
     this.activeTriggerKey = start ? triggerKey(start) : null;
     const goal = this.state.goal;
     this.runOwner = goal?.status === "active" && !this.isDeferredGoal(goal) ? { goalId: goal.id } : "unrelated";
+    this.hadToolWorkInRun = false;
+    if (this.goalActiveForCurrentRun(goal)) syncGoalTools(this.pi, true);
     this.wire.userTurnSeq++;
   }
 
@@ -406,8 +551,13 @@ export class GoalLoop implements LoopHost {
       this.cancelledPendingStarts.has(triggerKey(message.details));
   }
 
-  private beginOperation(native?: AbortSignal) {
+  private cancelOperation(): void {
     this.state.opAbortController?.abort();
+    this.state.opAbortController = undefined;
+  }
+
+  private beginOperation(native?: AbortSignal) {
+    this.cancelOperation();
     const controller = new AbortController();
     this.state.opAbortController = controller;
     const detach = this.rpc ? observeRpcClose(() => controller.abort()) : undefined;
@@ -433,16 +583,18 @@ export class GoalLoop implements LoopHost {
   }
 
   private cancelSessionWork(): void {
+    this.cancelPassive();
     this.cancelPendingCreate();
     this.clearDeferred();
     this.quotaIdle = undefined;
     this.state.cancelPending();
-    this.preparedActivity = undefined;
+    this.preparedCompaction = undefined;
   }
 
   private resetSession(): void {
     this.cancelSessionWork();
     this.resetRun();
+    this.resetProgress();
     this.inFlightBoundaryDraftGen = null;
     this.cancelledPendingStarts.clear();
     this.postCompactContractAnchor = undefined;
@@ -463,7 +615,11 @@ export class GoalLoop implements LoopHost {
     this.lastTurn = this.lastFallbackAssistantId = undefined;
     this.lastStatus = null;
     this.fallbackRetriedTurnSeqs.clear();
-    if (reason !== "tree") applyFlags(this, ctx, restored);
+    if (reason !== "tree") {
+      this.warnedOverrideSignature = null;
+      applyFlags(this, ctx, restored);
+    }
+    this.warnOverrideMismatch(ctx);
     if (paused) {
       this.persist(ctx);
       ctx.ui.notify("Goal paused after reload. Use /goal resume to continue, or /goal clear to remove it.", "info");
@@ -482,6 +638,7 @@ export class GoalLoop implements LoopHost {
   }
 
   private cancel(ctx: Ctx): void {
+    this.cancelPassive();
     this.cancelPendingCreate();
     this.state.cancelPending();
     const goal = this.state.goal;
@@ -492,34 +649,77 @@ export class GoalLoop implements LoopHost {
   }
 
   private beforeCompact(event: SessionBeforeCompactEvent, ctx: Ctx): { cancel: true } | undefined {
-    this.preparedActivity = undefined;
     if (this.internalAbort !== null) return { cancel: true };
+    this.preparedCompaction = undefined;
+    if (event.signal.aborted) return undefined;
     const goal = this.state.goal;
-    if (event.signal.aborted || !this.goalActiveForCurrentRun(goal)) return undefined;
-    this.preparedActivity = {
-      sessionId: ctx.sessionManager.getSessionId(), goalId: goal.id, tools: collectToolActivity(event.branchEntries),
-    };
+    const goalId = goal && goal.status !== "complete" && !this.isDeferredGoal(goal) ? goal.id : null;
+    const unrelated = this.runOwner === "unrelated";
+    // A prepared null is a veto, distinct from a missing preparation.
+    this.preparedCompaction = { sessionId: ctx.sessionManager.getSessionId(), goalId, unrelated };
+    if (goalId !== null && !unrelated) this.preparedCompaction.tools = collectToolActivity(event.branchEntries);
     return undefined;
+  }
+
+  private freezeAnchor(ctx: Ctx, prepared?: PreparedCompaction): PersistedContractAnchor | undefined {
+    const goal = this.state.goal;
+    if (!goal || goal.status === "complete") return undefined;
+    if (prepared) {
+      if (prepared.goalId !== goal.id || prepared.sessionId !== ctx.sessionManager.getSessionId()) return undefined;
+    } else if (this.isDeferredGoal(goal)) return undefined;
+    const compaction = latestCompaction(ctx);
+    const recentTools = prepared ? prepared.tools : this.runOwner === "unrelated" ? undefined :
+      collectToolActivity(branchBeforeLatestCompaction(ctx.sessionManager.getBranch()));
+    const content = renderCompactGoalContract(goal, { recentTools, includeVerify: true });
+    this.postCompactContractAnchor = {
+      goalId: goal.id, content, compactionId: compaction?.id ?? null, anchorDigest: compaction?.digest ?? null,
+    };
+    if (!compaction) return undefined;
+    return { version: 1, goalId: goal.id, content, compactionId: compaction.id, digest: compaction.digest };
+  }
+
+  private tryAppend(type: string, data: unknown): boolean {
+    try {
+      this.pi.appendEntry(type, data);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private compact(ctx: Ctx, fromExtension: boolean): void {
     this.wire.reset();
-    const goal = this.state.goal;
-    const prepared = this.preparedActivity;
-    this.preparedActivity = this.postCompactContractAnchor = undefined;
-    if (this.goalActiveForCurrentRun(goal) && !fromExtension) {
-      const recentTools = prepared?.goalId === goal.id && prepared.sessionId === ctx.sessionManager.getSessionId()
-        ? prepared.tools : collectToolActivity(branchBeforeLatestCompaction(ctx.sessionManager.getBranch()));
-      const content = renderCompactGoalContract(goal, { recentTools, includeVerify: true });
-      this.postCompactContractAnchor = { goalId: goal.id, content, anchorDigest: null };
+    const prepared = this.preparedCompaction;
+    this.preparedCompaction = this.postCompactContractAnchor = undefined;
+    const anchor = fromExtension ? undefined : this.freezeAnchor(ctx, prepared);
+    const savedAnchor = !anchor || this.tryAppend(CONTRACT_ANCHOR_TYPE, anchor);
+    const savedSnapshot = this.tryAppend(STATE_TYPE, this.state.snapshot());
+    this.sync(ctx);
+    if (!savedAnchor || !savedSnapshot) {
+      ctx.ui.notify("Disk persistence failed after compaction. In-memory state remains active for this session; " +
+        "recovery of unsaved entries after /reload or restart is not guaranteed.", "warning");
     }
-    this.persist(ctx);
   }
 
-  private activeAnchor(): ContractAnchor | undefined {
-    const anchor = this.postCompactContractAnchor;
+  private resolveActiveAnchor(ctx: Ctx, summaryDigest: string): ContractAnchor | undefined {
     const goal = this.state.goal;
-    return anchor && this.goalActiveForCurrentRun(goal) && anchor.goalId === goal.id ? anchor : undefined;
+    if (!this.goalActiveForCurrentRun(goal)) return undefined;
+    const compaction = latestCompaction(ctx);
+    const anchor = this.postCompactContractAnchor;
+    if (anchor?.goalId === goal.id && (anchor.compactionId === null || anchor.compactionId === compaction?.id) &&
+        (anchor.anchorDigest === null || anchor.anchorDigest === summaryDigest)) {
+      anchor.anchorDigest = summaryDigest;
+      anchor.compactionId ??= compaction?.id ?? null;
+      return anchor;
+    }
+    this.postCompactContractAnchor = undefined;
+    if (!compaction || compaction.digest !== summaryDigest) return undefined;
+    const restored = restoreContractAnchor(ctx.sessionManager.getBranch(), goal.id, compaction.id, summaryDigest);
+    if (!restored) return undefined;
+    this.postCompactContractAnchor = {
+      goalId: goal.id, content: restored.content, compactionId: compaction.id, anchorDigest: summaryDigest,
+    };
+    return this.postCompactContractAnchor;
   }
 
   private context(event: ContextEvent, ctx: Ctx): ContextEventResult | undefined {
@@ -529,18 +729,14 @@ export class GoalLoop implements LoopHost {
     };
     const messages = event.messages.filter(keep);
     const filtered = messages.length !== event.messages.length ? { messages } : undefined;
-    const anchor = this.activeAnchor();
-    if (!anchor || messages.some(isContract)) return filtered;
+    if (messages.some(isContract)) return filtered;
     const index = summaryIndex(messages);
-    const digest = index < 0 ? null : anchorDigest(messages[index]);
-    if (!digest || (anchor.anchorDigest !== null && anchor.anchorDigest !== digest)) {
-      this.postCompactContractAnchor = undefined;
-      return filtered;
-    }
-    anchor.anchorDigest = digest;
-    if (filtered) anchor.filtered = true;
-    messages.splice(contractPosition(ctx, messages, index, keep), 0, {
-      role: "custom", customType: "pi-persistent-contract", content: anchor.content,
+    if (index < 0) return filtered;
+    const anchor = this.resolveActiveAnchor(ctx, anchorDigest(messages[index]));
+    if (!anchor) return filtered;
+    const at = contractPosition(ctx, messages, index, { keep, compactionId: anchor.compactionId });
+    messages.splice(at, 0, {
+      role: "custom", customType: CONTRACT_TYPE, content: anchor.content,
       display: false, timestamp: messages[index].timestamp,
     });
     return { messages };
@@ -549,13 +745,19 @@ export class GoalLoop implements LoopHost {
   // A later guard handler can count the unfiltered Pi projection and overshoot
   // our anchor. Only repair that pair after all conversation transforms ran.
   private alignGuard(messages: Message[]): ContextEventResult | undefined {
-    const anchor = this.activeAnchor();
-    if (!anchor?.filtered) return undefined;
+    const anchor = this.postCompactContractAnchor;
+    const goal = this.state.goal;
+    if (anchor?.compactionId == null || !this.goalActiveForCurrentRun(goal) || anchor.goalId !== goal.id) return undefined;
     const contract = messages.findIndex(m => m.role === "custom" && isContract(m) && m.content === anchor.content);
-    const guard = messages.findIndex(isGuard);
-    if (contract < 0 || guard <= contract) return undefined;
-    const ordered = messages.slice();
-    ordered.splice(contract, 0, ...ordered.splice(guard, 1));
+    if (contract < 0) return undefined;
+    const guards: Message[] = [];
+    const ordered = messages.filter((message, index) => {
+      if (index <= contract || !isForeignCompactionGuard(message, anchor.compactionId)) return true;
+      guards.push(message);
+      return false;
+    });
+    if (!guards.length) return undefined;
+    ordered.splice(contract, 0, ...guards);
     return { messages: ordered };
   }
 
@@ -572,6 +774,9 @@ export class GoalLoop implements LoopHost {
   }
 
   private startTurn(): void {
+    if (this.deferredExternal) this.discardPendingSettlement();
+    this.pendingBlockSetThisTurn = false;
+    this.syncGeneration();
     this.reconcileBoundary();
     const goal = this.state.goal;
     if (this.internalAbort === null && this.goalActiveForCurrentRun(goal)) this.claimActiveRun(goal.id);
@@ -589,18 +794,24 @@ export class GoalLoop implements LoopHost {
       ? { block: true, terminate: true, reason: "Goal budget reached" } : undefined;
   }
 
-  private finish(at: AtBoundary, kind?: GoalEventKind): BoundaryResult {
-    const entries = [...at.event.entries, this.boundaryDraft()];
+  private decisionEntries(at: Settlement): BoundaryState["entries"] {
+    // At idle Pi already committed all earlier proposals. Never replay them or
+    // mark our direct snapshot write as an outstanding boundary draft.
+    return at.event ? [...at.event.entries, this.boundaryDraft()] : [this.state.draft()];
+  }
+
+  private finish(at: Settlement, kind?: GoalEventKind): BoundaryResult {
+    const entries = this.decisionEntries(at);
     if (kind) entries.push(goalMessage(kind, at.goal));
     this.sync(at.ctx);
     return { entries, continue: false };
   }
 
-  private limit(at: AtBoundary, reason: BudgetReason): BoundaryResult {
+  private limit(at: Settlement, reason: BudgetReason): BoundaryResult {
     at.goal.budgetExceededReason = reason;
     this.state.transition("budget_limited");
     const decision = this.finish(at, "budget_limited");
-    if (at.event.type === "turn_end") {
+    if (at.event?.type === "turn_end") {
       this.internalAbort = "budget";
       at.ctx.abort();
     }
@@ -612,10 +823,49 @@ export class GoalLoop implements LoopHost {
       this.activeGoalThisTurnId === goal.id && event.outcome !== "aborted";
   }
 
+  private hasDeferredWave(goal: GoalState): boolean {
+    const marker = this.deferredWave;
+    if (marker && (!this.matchesGoal(goal, marker) || marker.wave !== goal.currentWave)) this.deferredWave = null;
+    return this.deferredWave !== null;
+  }
+
   private waveDue(goal: GoalState, ctx: Ctx): boolean {
+    if (this.state.forceWaveNextTurn || this.hasDeferredWave(goal)) return true;
     if (goal.wavesDisabled) return false;
-    if (goal.maxTurnsPerWave > 0 && goal.turnsInWave >= goal.maxTurnsPerWave) return true;
-    return contextWaveDue(goal, ctx, this.pi.getSettings?.());
+    return turnsWaveDue(goal) || contextWaveDue(goal, ctx, this.pi.getSettings?.());
+  }
+
+  private hasPendingReply(goal: GoalState): boolean {
+    return goal.verifiedCompleteGen === this.state.goalGeneration || this.hasPendingBlock(goal);
+  }
+
+  private canDeferWaveForReply(goal: GoalState, ctx: Ctx, event: TurnEndEvent): boolean {
+    if (this.state.forceWaveNextTurn || this.hasDeferredWave(goal)) return false;
+    if (!this.hasPendingReply(goal)) return false;
+    if (turnsWaveDue(goal) && goal.turnsInWave !== goal.maxTurnsPerWave) return false;
+    return endsWithGoalUpdate(event) && hasSafeReplyHeadroom(ctx, this.pi.getSettings?.());
+  }
+
+  private shouldRotateAtTurnEnd(goal: GoalState, ctx: Ctx, event: TurnEndEvent): boolean {
+    if (event.outcome !== "completed") return false;
+    if (!event.toolResults.length) return this.state.forceWaveNextTurn && !this.hasPendingReply(goal);
+    if (!this.waveDue(goal, ctx)) return false;
+    if (!this.canDeferWaveForReply(goal, ctx, event)) return true;
+    // One natural reply, even on the final wave. Compaction may lower reported
+    // usage, but cannot erase the rotation owed if the reply fails to settle.
+    this.deferredWave = { goalId: goal.id, generation: this.state.goalGeneration, wave: goal.currentWave };
+    return false;
+  }
+
+  private trackToolWork(event: TurnEndEvent, ctx: Ctx): void {
+    const tools = event.toolResults.length > 0;
+    if (tools) {
+      this.hadToolWorkInRun = true;
+      this.idleProseStreak = 0;
+    }
+    if (pendingInput(ctx, event).external || (tools && (!endsWithGoalUpdate(event) || !this.pendingBlockSetThisTurn))) {
+      this.clearPendingBlock();
+    }
   }
 
   // Pi normally commits turn_end even on abort. Also omit the persisted start
@@ -637,6 +887,7 @@ export class GoalLoop implements LoopHost {
     this.lastTurn = { id: event.messageEntryId, message: event.message, requestSeq: this.wire.lastRequestMeta?.requestSeq };
     const goal = this.state.goal;
     if (!this.chargeable(goal, event)) return undefined;
+    this.trackToolWork(event, ctx);
     goal.tokensUsed += tokenDeltaFromUsage(event.message.usage);
     goal.timeUsedSeconds = activeWallSec(goal);
     goal.turnsInWave++;
@@ -645,7 +896,9 @@ export class GoalLoop implements LoopHost {
     const at = { goal, event, ctx };
     const budget = hardLimit(goal);
     if (budget) return this.limit(at, budget);
-    if (event.outcome === "completed" && event.toolResults.length > 0 && this.waveDue(goal, ctx)) {
+    // prepareNextTurnWithContext snapshots tools before turn_start.
+    syncGoalTools(this.pi, true);
+    if (this.shouldRotateAtTurnEnd(goal, ctx, event)) {
       const rotated = await this.rotate(at);
       if (rotated || this.state.goal !== goal || goal.status !== "active") return rotated;
     }
@@ -654,8 +907,10 @@ export class GoalLoop implements LoopHost {
   }
 
   private async rotate(at: AtBoundary): Promise<Decision> {
+    this.clearPendingBlock();
+    this.hadToolWorkInRun = false;
     const { goal, event, ctx } = at;
-    if (goal.maxWaves > 0 && goal.currentWave >= goal.maxWaves) return this.limit(at, "max_waves");
+    if (waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
     if (event.entries.some(entry => entry.type === "compaction")) return undefined;
     const recentTools = collectToolActivity(ctx.sessionManager.getBranch(), event.entries);
     const summary = await this.operation(signal => waveHandoff(goal, {
@@ -668,6 +923,7 @@ export class GoalLoop implements LoopHost {
     goal.turnsInWave = goal.continuationsInWave = 0;
     goal.updatedAt = Date.now();
     this.state.forceWaveNextTurn = false;
+    this.deferredWave = null;
     this.postCompactContractAnchor = undefined;
     this.wire.reset();
     const compaction: CompactionEntryDraft = {
@@ -704,7 +960,7 @@ export class GoalLoop implements LoopHost {
     };
   }
 
-  private block(at: AtBoundary, reason: string): BoundaryResult {
+  private block(at: Settlement, reason: string): BoundaryResult {
     at.goal.blocker = reason;
     this.state.transition("blocked");
     return this.finish(at, "blocked");
@@ -729,16 +985,41 @@ export class GoalLoop implements LoopHost {
     return this.finish(at);
   }
 
-  private async verify(at: AtBoundary, turn: Turn): Promise<Audit> {
+  private countProse(goal: GoalState, { fp, complete }: Fingerprint, turn: AuditTurn): void {
+    const priorFp = goal.lastWorkspaceFp;
+    const priorComplete = goal.lastWorkspaceFpComplete;
+    const text = normalizeVisibleText(visible(turn.message));
+    const empty = !text && !turn.message.content.some(block => block.type === "toolCall");
+    const digest = turnDigest(fp, text);
+    goal.noProgressStreak = empty || goal.lastTurnDigest === digest ? goal.noProgressStreak + 1 : 0;
+    const unchangedIdle = !turn.hadToolWork && complete && priorComplete && priorFp === fp;
+    this.idleProseStreak = unchangedIdle ? this.idleProseStreak + 1 : 0;
+    goal.lastTurnDigest = digest;
+    goal.lastWorkspaceFp = fp;
+    goal.lastWorkspaceFpComplete = complete;
+  }
+
+  private unprovenPass(goal: GoalState, result: VerificationResult, turn: AuditTurn): void {
+    goal.lastVerifyStatus = null;
+    goal.lastVerifyExitCode = result.exitCode;
+    goal.lastVerifySummary = "Checks passed, but no workspace or deliverable change could be proven. " +
+      "Review the objective and call update_goal with status complete if it is already satisfied.";
+    goal.lastErrorTail = goal.lastErrorHash = null;
+    goal.updatedAt = Date.now();
+    const complete = result.preFp.complete && result.postFp.complete;
+    this.countProse(goal, { fp: result.postFp.fp, complete }, turn);
+  }
+
+  private async verify(at: Settlement, turn: AuditTurn): Promise<Audit> {
     const { goal, ctx } = at;
     if (hardLimit(goal)) return "limit";
     const startGen = this.state.goalGeneration;
     const deadlineMs = effectiveVerifyDeadlineMs(goal);
     const result = await this.operation(signal => runVerification(goal, ctx.cwd, { signal, cache: goal, deadlineMs }));
-    if (!result || result.cancelled || this.state.goalGeneration !== startGen) return "cancelled";
+    if (!result || result.cancelled || this.state.goalGeneration !== startGen || lostIdle(at)) return "cancelled";
     if (hardLimit(goal)) return "limit";
     if (result.passed && !hasProvenWorkspaceChange(goal, result) && goal.verifiedCompleteGen !== startGen) {
-      unprovenPass(goal, result, turn);
+      this.unprovenPass(goal, result, turn);
       return "failed";
     }
     recordVerification(goal, result);
@@ -747,21 +1028,22 @@ export class GoalLoop implements LoopHost {
     return "failed";
   }
 
-  private async audit(at: AtBoundary, turn: Turn): Promise<Audit> {
-    const { goal, ctx } = at;
+  private async audit(at: Settlement, turn: AuditTurn): Promise<Audit> {
+    const { goal } = at;
     if (mechanical(goal)) return this.verify(at, turn);
     if (goal.verifiedCompleteGen === this.state.goalGeneration) return hardLimit(goal) ? "limit" : "complete";
-    return this.auditProse(goal, ctx, turn);
+    return this.auditProse(at, turn);
   }
 
-  private async auditProse(goal: GoalState, ctx: Ctx, turn: Turn): Promise<Audit> {
+  private async auditProse(at: Settlement, turn: AuditTurn): Promise<Audit> {
+    const { goal, ctx } = at;
     const startGen = this.state.goalGeneration;
     const deadlineMs = effectiveVerifyDeadlineMs(goal);
     try {
       const result = await this.operation(signal => computeWorkspaceFingerprint(ctx.cwd, [], { signal, deadlineMs }));
-      if (!result || this.state.goalGeneration !== startGen) return "cancelled";
+      if (!result || this.state.goalGeneration !== startGen || lostIdle(at)) return "cancelled";
       if (hardLimit(goal)) return "limit";
-      countProse(goal, result.fp, turn);
+      this.countProse(goal, result, turn);
       return "failed";
     } catch (error) {
       if (!(error instanceof VerificationInterrupted)) throw error;
@@ -771,36 +1053,69 @@ export class GoalLoop implements LoopHost {
     }
   }
 
-  private async continueGoal(at: AtBoundary): Promise<Decision> {
-    const { goal, event, ctx } = at;
+  private async continueGoal(at: Settlement): Promise<Decision> {
+    const { goal, ctx } = at;
     const generation = this.state.goalGeneration;
-    if (this.state.forceWaveNextTurn || this.waveDue(goal, ctx)) {
-      const rotated = await this.rotate(at);
-      if (rotated || generation !== this.state.goalGeneration || ctx.hasPendingMessages()) return rotated;
+    if (this.waveDue(goal, ctx)) {
+      if (at.allowCompact === false) {
+        if (waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
+        this.state.forceWaveNextTurn = true;
+      } else {
+        const rotated = await this.rotate(at);
+        if (rotated || generation !== this.state.goalGeneration || ctx.hasPendingMessages()) return rotated;
+      }
     }
     goal.continuationsInWave++;
     goal.totalContinuations++;
     goal.updatedAt = Date.now();
     this.sync(ctx);
-    return { entries: [...event.entries, this.boundaryDraft(), goalMessage("continuation", goal)], continue: true };
+    return { entries: [...this.decisionEntries(at), goalMessage("continuation", goal)], continue: true };
   }
 
-  private async settleCompleted(at: AtBoundary, turn: Turn): Promise<Decision> {
-    const { goal, ctx } = at;
+  private yieldToInput(at: Settlement, turn: Turn): boolean {
+    if (!at.event) return false;
+    const { user, external } = pendingInput(at.ctx, at.event);
+    if (user) this.discardPendingSettlement();
+    else if (external) {
+      this.deferredExternal = {
+        goalId: at.goal.id, generation: this.state.goalGeneration, turn,
+        idle: this.deferredExternal?.idle ?? this.waitForQuotaIdle?.(),
+      };
+    }
+    return external;
+  }
+
+  private accountTurn(goal: GoalState, turn: Turn): void {
+    goal.lastAccountedTurnId = turn.id;
+    this.hadToolWorkInRun = false;
+  }
+
+  private takeSettlementInput(goal: GoalState) {
+    const reason = this.consumePendingBlock(goal);
+    return { pendingBlock: reason, hadToolWork: this.hadToolWorkInRun };
+  }
+
+  private async settleCompleted(at: Settlement, turn: Turn): Promise<Decision> {
+    const { goal } = at;
     const limit = hardLimit(goal);
     if (limit) return this.limit(at, limit);
-    if (ctx.hasPendingMessages() || goal.lastAccountedTurnId === turn.id) return undefined;
+    if (this.yieldToInput(at, turn) || goal.lastAccountedTurnId === turn.id) return undefined;
+    const { pendingBlock, hadToolWork } = at.event ? this.takeSettlementInput(goal) : at.snapshot;
+    if (pendingBlock !== undefined) {
+      this.accountTurn(goal, turn);
+      return this.block(at, pendingBlock);
+    }
     const startGen = this.state.goalGeneration;
-    const result = await this.audit(at, turn);
-    if (startGen !== this.state.goalGeneration) return undefined;
+    const result = await this.audit(at, { ...turn, hadToolWork });
+    if (startGen !== this.state.goalGeneration || lostIdle(at)) return undefined;
     if (result === "limit") return this.limit(at, hardLimit(goal) ?? "wall");
-    if (ctx.hasPendingMessages()) return undefined;
-    if (result === "cancelled") return this.state.forceWaveNextTurn ? this.continueGoal(at) : undefined;
-    goal.lastAccountedTurnId = turn.id;
+    if (this.yieldToInput(at, turn)) return undefined;
+    if (result === "cancelled") return at.event && this.state.forceWaveNextTurn ? this.continueGoal(at) : undefined;
+    this.accountTurn(goal, turn);
     return this.afterAudit(at, result);
   }
 
-  private afterAudit(at: AtBoundary, result: "complete" | "failed"): Decision | Promise<Decision> {
+  private afterAudit(at: Settlement, result: "complete" | "failed"): Decision | Promise<Decision> {
     const { goal } = at;
     const afterCheck = hardLimit(goal);
     if (afterCheck) return this.limit(at, afterCheck);
@@ -808,8 +1123,12 @@ export class GoalLoop implements LoopHost {
       this.state.transition("complete");
       return this.finish(at, "complete");
     }
+    if (this.hasDeferredWave(goal) && waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
     if (goal.noProgressStreak >= goal.maxNoProgress) {
       return this.block(at, goal.lastVerifySummary ?? "Repeated or empty responses without progress.");
+    }
+    if (this.idleProseStreak >= goal.maxNoProgress) {
+      return this.block(at, "Repeated text-only replies without tool activity or workspace changes.");
     }
     return this.continueGoal(at);
   }
@@ -830,12 +1149,14 @@ export class GoalLoop implements LoopHost {
     return this.settleLatest(at, this.lastTurn ?? turn);
   }
 
-  private async settleLatest(at: AtBoundary, latest?: Turn): Promise<Decision> {
+  private async settleLatest(at: Settlement, latest?: Turn): Promise<Decision> {
     const { goal } = at;
     if (!latest) return undefined;
+    const generation = this.state.goalGeneration;
     try {
       return await this.settleCompleted(at, latest);
     } catch (error) {
+      if (generation !== this.state.goalGeneration || lostIdle(at)) return undefined;
       if (this.state.goal !== goal || goal.status !== "active") return undefined;
       return this.block(at, `Could not verify progress. ${(error as Error).message.slice(0, 1024)}`);
     }
@@ -860,24 +1181,68 @@ export class GoalLoop implements LoopHost {
     this.state.backoffTimer = timer.unref();
   }
 
-  private settled(ctx: Ctx, aborted: boolean): void {
-    this.reconcileBoundary();
-    const goal = this.state.goal;
-    const wasInternalAbort = this.internalAbort !== null;
-    const wasOwned = this.goalActiveForCurrentRun(goal);
-    const idle = this.quotaIdle;
-    this.quotaIdle = undefined;
-    this.resetRun();
-    if (wasInternalAbort) {
-      this.sync(ctx);
-      return;
+  private applyIdleDecision(decision: BoundaryResult): void {
+    const entries = decision.entries ?? [];
+    const lastMessage = entries.map(entry => entry.type).lastIndexOf("custom_message");
+    for (const [index, entry] of entries.entries()) {
+      if (entry.type === "custom") this.pi.appendEntry(entry.customType, entry.data);
+      if (entry.type === "custom_message") {
+        const { customType, content, display, details } = entry;
+        const triggerTurn = Boolean(decision.continue && index === lastMessage);
+        this.pi.sendMessage({ customType, content, display, details }, { triggerTurn });
+      }
     }
-    if (aborted && wasOwned) {
-      this.state.transition("paused");
-      this.persist(ctx);
-      ctx.ui.notify("Goal paused. Use /goal resume to continue.", "info");
-    } else if (!aborted && idle && goal?.status === "usage_limited" && goal.nextRetryAt !== null) {
-      this.scheduleRetry(ctx, goal, idle);
+  }
+
+  private cancelPassive(): void {
+    clearTimeout(this.passiveTimer);
+    this.passiveTimer = undefined;
+  }
+
+  // Pi queues commands while awaiting agent_settled. Leave that handler before
+  // starting verification so /goal pause and /goal clear can interrupt it.
+  private schedulePassive(ctx: Ctx, snapshot: PassiveSnapshot): void {
+    this.cancelPassive();
+    const timer = setTimeout(() => {
+      void this.settlePassive(ctx, snapshot, timer).catch(() => {
+        try { ctx.ui.notify("Could not settle the goal after a passive message. Check /goal status.", "warning"); }
+        catch { /* The runtime may already have been replaced. */ }
+      });
+    }, 0);
+    this.passiveTimer = timer.unref();
+  }
+
+  private async settlePassive(ctx: Ctx, snapshot: PassiveSnapshot, timer: ReturnType<typeof setTimeout>): Promise<void> {
+    if (snapshot.deferred.idle) await snapshot.deferred.idle; // isIdle() is already true during agent_settled.
+    if (this.passiveTimer !== timer) return;
+    this.passiveTimer = undefined;
+    const goal = this.state.goal;
+    if (!this.goalActiveForCurrentRun(goal) || !this.matchesGoal(goal, snapshot.deferred)) return;
+    const at: AtIdle = { ctx, goal, allowCompact: false, snapshot };
+    if (lostIdle(at)) return;
+    const decision = await this.settleLatest(at, snapshot.deferred.turn);
+    if (decision && this.state.goal === goal && !lostIdle(at)) this.applyIdleDecision(decision);
+  }
+
+  private settled(ctx: Ctx, aborted: boolean): void {
+    try {
+      this.reconcileBoundary();
+      const goal = this.state.goal;
+      const idle = this.quotaIdle;
+      this.quotaIdle = undefined;
+      if (this.internalAbort !== null) return this.sync(ctx);
+      if (aborted) {
+        if (!this.goalActiveForCurrentRun(goal)) return;
+        this.state.transition("paused");
+        this.persist(ctx);
+        ctx.ui.notify("Goal paused. Use /goal resume to continue.", "info");
+      } else if (this.deferredExternal && this.goalActiveForCurrentRun(goal)) {
+        this.schedulePassive(ctx, { deferred: this.deferredExternal, ...this.takeSettlementInput(goal) });
+      } else if (idle && goal?.status === "usage_limited" && goal.nextRetryAt !== null) {
+        this.scheduleRetry(ctx, goal, idle);
+      }
+    } finally {
+      this.resetRun();
     }
   }
 
@@ -894,12 +1259,13 @@ export class GoalLoop implements LoopHost {
     pi.on("session_before_switch", () => this.cancelSessionWork());
     pi.on("session_before_fork", () => this.cancelSessionWork());
     pi.on("session_shutdown", () => {
+      this.warnedOverrideSignature = null;
       this.resetSession();
       this.unsubscribe?.();
       this.unsubscribe = undefined;
     });
     pi.on("session_before_compact", (event, ctx) => this.beforeCompact(event, ctx));
-    pi.on("session_compact_failed", () => { this.preparedActivity = undefined; });
+    pi.on("session_compact_failed", () => { this.preparedCompaction = undefined; });
     pi.on("session_compact", (event, ctx) => this.compact(ctx, event.fromExtension));
     pi.on("context", (event, ctx) => this.context(event, ctx));
     pi.on("context_with_system", ({ messages }) => this.alignGuard(messages));
@@ -919,9 +1285,18 @@ export class GoalLoop implements LoopHost {
   register(): void {
     this.registerSession();
     const { pi, wire, state } = this;
-    pi.on("input", (_event, ctx) => this.cancel(ctx));
+    pi.on("input", (_event, ctx) => {
+      this.discardPendingSettlement();
+      this.cancel(ctx);
+    });
+    pi.on("message_start", ({ message }) => {
+      if (!this.deferredExternal && externalInput(message)) this.clearPendingBlock();
+    });
     pi.on("before_agent_start", (event, ctx) => this.beforeAgentStart(event, ctx));
-    pi.on("agent_start", (_event, ctx) => this.cancel(ctx));
+    pi.on("agent_start", (_event, ctx) => {
+      if (this.deferredExternal) this.discardPendingSettlement();
+      this.cancel(ctx);
+    });
     pi.on("turn_start", () => this.startTurn());
     pi.on("before_provider_request", (event, ctx) => this.prepareRequest(event.payload, ctx));
     pi.on("after_provider_response", event => {

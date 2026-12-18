@@ -9,16 +9,18 @@ import { setImmediate as nextTick, setTimeout as delay } from "node:timers/promi
 import { Agent, type AgentMessage, type AgentToolResult, type BeforeToolCallResult } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, type AssistantMessageEventStream, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import type {
-  BoundaryResult, ContextEvent, ExtensionAPI, ExtensionContext, ExtensionVirtualModel, SessionBoundaryDraft,
+  BoundaryResult, ContextEvent, ExtensionAPI, ExtensionContext, ExtensionVirtualModel, SessionBoundaryDraft, SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { createExecutableShim } from "./exec-shim.ts";
 import { registerCommands } from "../src/harness/commands.ts";
 import { GoalLoop, tokenDeltaFromUsage } from "../src/harness/loop.ts";
 import { registerTools } from "../src/harness/tools.ts";
+import { anchorDigest } from "../src/model-layer/controls.ts";
 import { registerVirtualModels } from "../src/model-layer/virtual-models.ts";
-import { restoreFromBranch } from "../src/state/store.ts";
+import { isValidContractAnchor, restoreFromBranch } from "../src/state/store.ts";
 import { computeWorkspaceFingerprint } from "../src/verify/fingerprint.ts";
-import { EVENT_TYPE, STATE_TYPE, WAVE_SOURCE, type PersistedSnapshot } from "../src/types.ts";
+import { CONTRACT_ANCHOR_TYPE, EVENT_TYPE, isRecord, STATE_TYPE, WAVE_SOURCE, type PersistedSnapshot } from "../src/types.ts";
 
 const agentDir = mkdtempSync(path.join(os.tmpdir(), "loop-agent-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -44,11 +46,11 @@ function assistant(text = "progress", errorMessage?: string): AssistantMessage {
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 type Command = (args: string, ctx: ExtensionContext) => Promise<void>;
 type Tool = {
-  name: string; executionMode: string;
+  name: string; executionMode: string; parameters: unknown; description: string;
   execute(id: string, params: unknown, signal: AbortSignal | undefined, update: undefined, ctx: ExtensionContext):
     Promise<AgentToolResult<unknown>>;
 };
-type TurnOptions = { tools?: number; entries?: SessionBoundaryDraft[]; status?: number; noRequest?: boolean };
+type TurnOptions = { tools?: number | AgentMessage[]; entries?: SessionBoundaryDraft[]; status?: number; noRequest?: boolean };
 type Message = { customType: string; content: string; details: { kind: string; goalId: string; generation: number } };
 
 class Host {
@@ -70,6 +72,7 @@ class Host {
   confirmations = 0;
   idle = true;
   pending = false;
+  pendingMessages: AgentMessage[] = [];
   oauth = false;
   settings: unknown = {};
   usage: ReturnType<ExtensionContext["getContextUsage"]> = { tokens: 0, contextWindow: model.contextWindow, percent: 0 };
@@ -146,8 +149,8 @@ class Host {
   get goal() { return this.state.goal!; }
   file(name: string) { return path.join(this.cwd, name); }
   command(args: string, name = "goal") { return this.commands.get(name)!(args, this.ctx); }
-  update(signal?: AbortSignal) {
-    return this.tools.get("update_goal")!.execute("c", { status: "complete" }, signal, undefined, this.ctx);
+  update(signal?: AbortSignal, params: unknown = { status: "complete" }) {
+    return this.tools.get("update_goal")!.execute("c", params, signal, undefined, this.ctx);
   }
   fire<T = unknown>(name: string, event = {}): T {
     return this.handlers.get(name)!({ type: name, ...event }, this.ctx) as T;
@@ -174,7 +177,7 @@ class Host {
     this.id++;
     return this.fire("turn_end", {
       ...this.boundary(options.entries), messageEntryId: String(this.id), message,
-      toolResults: Array(options.tools ?? 0).fill({ role: "toolResult" }),
+      toolResults: Array.isArray(options.tools) ? options.tools : Array(options.tools ?? 0).fill({ role: "toolResult" }),
     });
   }
   boundary(entries: SessionBoundaryDraft[] = []) {
@@ -182,7 +185,8 @@ class Host {
     const outcome = ["error", "aborted"].includes(last.stopReason) ? last.stopReason : "completed";
     return {
       outcome, entries, continue: !!entries.length,
-      context: { contextEntries: [{ sourceEntry: { type: "message", id: String(this.id), message: last }, messages: [last] }] },
+      context: { pendingMessages: this.pendingMessages,
+        contextEntries: [{ sourceEntry: { type: "message", id: String(this.id), message: last }, messages: [last] }] },
     };
   }
   async settle(entries?: SessionBoundaryDraft[]): Promise<BoundaryResult | undefined> {
@@ -539,6 +543,343 @@ test("tool creation is explicit and cannot replace a contract, prose completion 
   assert.equal((await h.update()).isError, true);
 });
 
+const blocked = { status: "blocked", reason: "Access to the input data is required" };
+const foreignSteer: AgentMessage = { role: "custom", customType: "ext-steer", content: "new information", display: false, timestamp: 1 };
+const userSteer: AgentMessage = { role: "user", content: "new information", timestamp: 1 };
+
+function toolResult(toolName: string, isError = false): AgentMessage {
+  return { role: "toolResult", content: [], toolName, toolCallId: toolName, isError, timestamp: Date.now() };
+}
+
+interface UpdateOptions {
+  block?: boolean;
+  before?: "read" | "bash";
+  after?: "bash";
+  outcome?: "failed" | "cancelled" | "stale";
+}
+
+async function updateTurn(h: Host, options: UpdateOptions = {}) {
+  h.fire("turn_start");
+  h.request();
+  const args = options.block ? blocked : { status: "complete" };
+  const signal = options.outcome === "cancelled" ? AbortSignal.abort() : undefined;
+  const update = await h.update(signal, args);
+  assert.equal(update.isError, options.outcome === "failed" || options.outcome === "cancelled");
+  if (options.outcome === "stale") {
+    h.state.transition("paused");
+    h.state.transition("active");
+  }
+  const names = [options.before, "update_goal", options.after].filter((s): s is string => !!s);
+  const message = toolRequest();
+  message.content = names.map(name => ({ type: "toolCall", id: name, name, arguments: name === "update_goal" ? args : {} }));
+  const tools = names.map(name => toolResult(name, name === "update_goal" && update.isError));
+  return h.end(message, { tools });
+}
+
+test("update_goal exposes a flat enum and requires a concrete reason, active goal, signal and budget", async t => {
+  const h = new Host(t);
+  const tool = h.tools.get("update_goal")!;
+  const schema = JSON.parse(JSON.stringify(tool.parameters));
+  assert.deepEqual(schema.properties.status, { type: "string", enum: ["complete", "blocked"] });
+  assert.deepEqual(schema.required, ["status"]);
+  assert.equal(schema.properties.reason.type, "string");
+  assert.equal(schema.additionalProperties, false);
+  assert.match(tool.description, /never for fixable test or build failures/);
+  assert.equal((await h.update(undefined, blocked)).isError, true);
+  await h.command("--tokens 20 work");
+  assert.match(h.startMessage.content, /Never use blocked for fixable test or build failures/);
+  const writes = h.branch.length;
+  for (const reason of [undefined, null, 1, "", "  ", "bad\0reason", "x".repeat(1025) + "\0"]) {
+    const invalid = await h.update(undefined, { status: "blocked", reason });
+    assert.equal(invalid.isError, true);
+    assert.match(JSON.stringify(invalid.content), /A concrete nonempty reason is required when status is blocked\./);
+  }
+  assert.equal((await h.update(AbortSignal.abort(), blocked)).isError, true);
+  h.goal.tokensUsed = 20;
+  assert.equal((await h.update(undefined, blocked)).isError, true);
+  assert.equal(h.branch.length, writes);
+  await h.command("pause");
+  assert.equal((await h.update(undefined, blocked)).isError, true);
+});
+
+test("pending block settles once without running checks and resume releases it", async t => {
+  const h = new Host(t);
+  await h.command("--verify 'touch checked' task");
+  h.goal.verifiedCompleteGen = h.state.goalGeneration;
+  h.goal.verifiedCompleteFp = "previous";
+  const reason = "Permission required: " + "x".repeat(1500);
+  const result = await h.update(undefined, { status: "blocked", reason: `  ${reason}  ` });
+  assert.equal(result.isError, false);
+  assert.match(JSON.stringify(result.content), /Blocker recorded.*current evidence now/);
+  assert.equal(h.goal.verifiedCompleteGen, null);
+  assert.equal(h.goal.verifiedCompleteFp, null);
+  assert.equal(h.goal.status, "active");
+  assert.doesNotMatch(JSON.stringify(h.branch), /Permission required|pendingBlock/);
+  await h.turn(assistant("Missing permission"));
+  const decision = await h.settle();
+  assert.equal(snapshot(decision).goal?.status, "blocked");
+  assert.equal(h.goal.lastAccountedTurnId, String(h.id));
+  assert.equal(h.goal.blocker, reason.slice(0, 1024));
+  assert.equal(existsSync(h.file("checked")), false);
+  assert.equal(waveDraft(decision), undefined);
+  assert.equal(await h.settle(), undefined);
+  await h.command("resume");
+  assert.equal(h.goal.status, "active");
+  assert.equal(h.goal.blocker, null);
+});
+
+test("a pending blocker never wins over a hard limit, a later completion or a new generation", async t => {
+  for (const change of ["limit", "complete", "failed", "generation", "replacement", "reload", "settled"]) {
+    const h = new Host(t);
+    await h.command(`${change === "failed" ? "--verify false" : ""} task`);
+    await updateTurn(h, { block: true });
+    if (change === "complete" || change === "failed") assert.equal((await h.update()).isError, change === "failed");
+    if (change === "replacement") await h.command("--replace different");
+    if (change === "reload") h.fire("session_start", { reason: "reload" });
+    if (change === "generation") await h.command("pause");
+    if (change === "reload" || change === "generation") await h.command("resume");
+    if (change === "settled") h.fire("agent_settled", { aborted: false });
+    await h.turn();
+    if (change === "limit") h.goal.tokenBudget = h.goal.tokensUsed;
+    await h.settle();
+    assert.equal(h.goal.status, change === "limit" ? "budget_limited" : change === "complete" ? "complete" : "active", change);
+    assert.equal(h.goal.blocker, null);
+  }
+});
+
+async function yieldToExternal(h: Host, message: AgentMessage, entries: SessionBoundaryDraft[] = []) {
+  const before = h.state.snapshot();
+  const writes = h.branch.length;
+  h.pendingMessages = [message];
+  assert.equal(await h.settle(entries), undefined);
+  assert.deepEqual(h.state.snapshot(), before);
+  assert.equal(h.branch.length, writes);
+  h.pendingMessages = [];
+}
+
+test("both queued and delivered steering invalidate stale blockers, but our own pursuit events do not", async t => {
+  for (const message of [userSteer, foreignSteer]) {
+    for (const at of ["queued-turn", "queued-settle", "delivered", "input", "user-queue"]) {
+      const h = new Host(t);
+      await h.command("task");
+      if (at === "delivered") h.fire("input"); // input may precede update_goal in a slow batch
+      if (at === "queued-turn") h.pendingMessages = [message];
+      await updateTurn(h, { block: true, before: "bash" });
+      h.pendingMessages = [];
+      if (at === "delivered") h.fire("message_start", { message });
+      if (at === "input") h.fire("input");
+      if (at === "queued-settle") await yieldToExternal(h, message);
+      if (at === "user-queue") {
+        h.pending = true;
+        assert.equal(await h.settle(), undefined);
+        h.pending = false;
+      }
+      await h.turn();
+      assert.equal((await h.settle())?.continue, true, at);
+      assert.equal(h.goal.status, "active");
+    }
+  }
+  const h = new Host(t);
+  await h.command("task");
+  h.pendingMessages = [EVENT_TYPE, CONTRACT].map(customType => ({ ...foreignSteer, customType }));
+  await updateTurn(h, { block: true });
+  for (const message of h.pendingMessages) h.fire("message_start", { message });
+  await h.turn();
+  assert.equal(snapshot(await h.settle()).goal?.status, "blocked");
+});
+
+test("deferred external settlement keeps a blocker for a passive flush, not for a new turn", async t => {
+  for (const next of ["agent_settled", "turn_start", "agent_start"]) {
+    const h = new Host(t);
+    await h.command("--verify 'touch checked' task");
+    await updateTurn(h, { block: true });
+    await h.turn(assistant("Waiting for permission"));
+    await yieldToExternal(h, foreignSteer);
+    h.fire("message_start", { message: foreignSteer });
+    assert.equal(existsSync(h.file("checked")), false);
+    if (next === "agent_settled") {
+      h.fire(next, { aborted: false });
+      await until(() => h.goal.status === "blocked", "passive blocker");
+      assert.equal(h.goal.status, "blocked");
+      assert.equal(h.goal.blocker, blocked.reason);
+      assert.equal(h.goal.lastAccountedTurnId, String(h.id));
+      assert.equal(existsSync(h.file("checked")), false);
+      assert.equal(h.sent.at(-1)?.triggerTurn, false);
+      assert.equal(h.sent.at(-1)?.message.details.kind, "blocked");
+      assert.deepEqual(restoreFromBranch(h.ctx.sessionManager), h.state.snapshot());
+    } else {
+      h.fire(next);
+      if (next === "turn_start") await h.end(assistant("New evidence"));
+      assert.equal(snapshot(await h.settle()).goal?.status, "complete");
+      assert.equal(h.goal.blocker, null);
+      assert.ok(existsSync(h.file("checked")));
+    }
+  }
+});
+
+test("deferred external settlement is discarded on abort, user queue, busy session or replacement", async t => {
+  for (const action of ["abort", "pending", "busy", "replace"]) {
+    const h = new Host(t);
+    await h.command("--verify 'touch checked' task");
+    await h.turn();
+    await yieldToExternal(h, foreignSteer);
+    if (action === "replace") await h.command("--replace other");
+    h.pending = action === "pending";
+    h.idle = action !== "busy";
+    const sent = h.sent.length;
+    const operation = t.mock.method(h.loop, "operation");
+    h.fire("agent_settled", { aborted: action === "abort" });
+    await delay(5);
+    assert.equal(operation.mock.callCount(), 0);
+    assert.equal(h.goal.status, action === "abort" ? "paused" : "active");
+    assert.equal(existsSync(h.file("checked")), false);
+    assert.equal(h.sent.length, sent);
+  }
+});
+
+test("passive timer yields synchronously and cancels before verification on input, stop or session changes", async t => {
+  for (const action of ["input", "before_agent_start", "agent_start", "pause", "clear", "session_before_switch",
+    "session_before_fork", "session_shutdown", "session_tree"]) {
+    const h = new Host(t);
+    await h.command("--verify 'touch checked' task");
+    await h.turn();
+    await yieldToExternal(h, foreignSteer);
+    const operation = t.mock.method(h.loop, "operation");
+    assert.equal(h.fire("agent_settled", { aborted: false }), undefined);
+    assert.equal(h.loop.ownsCurrentOrPendingRun(h.goal.id), false);
+    if (action === "pause" || action === "clear") await h.command(action);
+    else h.fire(action, { messageType: "user", prompt: "new work" });
+    await delay(5);
+    assert.equal(operation.mock.callCount(), 0, action);
+    assert.equal(existsSync(h.file("checked")), false, action);
+  }
+});
+
+test("passive timer reserves busy-session idle and rechecks cancellation and generation after it resolves", async t => {
+  for (const action of ["verify", "cancel", "generation"]) {
+    const h = new Host(t);
+    await h.command("--verify 'touch checked' task");
+    const idle = latch();
+    const wait = t.mock.fn(() => idle.ready);
+    h.loop.waitForQuotaIdle = wait;
+    const operation = t.mock.method(h.loop, "operation");
+    h.idle = false;
+    await h.turn();
+    await yieldToExternal(h, foreignSteer);
+    assert.equal(wait.mock.callCount(), 1);
+    h.idle = true; // Pi reports idle before the remaining settled handlers finish.
+    h.fire("agent_settled", { aborted: false });
+    await delay(10);
+    assert.equal(operation.mock.callCount(), 0);
+    if (action === "cancel") h.fire("input"); // Leaves the same active generation.
+    if (action === "generation") {
+      h.state.transition("paused");
+      h.state.transition("active");
+    }
+    idle.release();
+    await nextTick();
+    if (action === "verify") await until(() => h.goal.status === "complete", "passive verification after idle");
+    assert.equal(operation.mock.callCount(), action === "verify" ? 1 : 0, action);
+    assert.equal(existsSync(h.file("checked")), action === "verify", action);
+    assert.equal(h.goal.status, action === "verify" ? "complete" : "active");
+  }
+});
+
+test("a passive timer reports a failed snapshot write without an unhandled rejection", async t => {
+  const h = new Host(t);
+  await h.command("task");
+  await h.update();
+  await h.turn();
+  await yieldToExternal(h, foreignSteer);
+  h.loop.pi.appendEntry = () => { throw new Error("disk full"); };
+  h.fire("agent_settled", { aborted: false });
+  await until(() => h.notices.some(note => note.includes("Could not settle the goal")), "passive write warning");
+  assert.equal(h.triggers.length, 1);
+});
+
+test("passive settlement remembers tool activity across the idle reset", async t => {
+  const h = new Host(t);
+  await h.command("--no-progress 1 task");
+  await proseReply(h, "baseline");
+  await h.turn(toolRequest(), { tools: 1 });
+  await h.turn(assistant("new observations"));
+  await yieldToExternal(h, foreignSteer);
+  h.fire("agent_settled", { aborted: false });
+  await until(() => h.sent.length === 2, "passive research continuation");
+  assert.equal(h.goal.status, "active");
+  assert.equal(h.startMessage.details.kind, "continuation");
+});
+
+test("a deferred audit rechecks idle, user input and generation after verification returns", async t => {
+  for (const change of ["busy", "pending", "generation"]) {
+    const h = new Host(t);
+    await h.command("--verify 'touch checked' task");
+    await h.turn();
+    await yieldToExternal(h, foreignSteer);
+    const writes = h.branch.length;
+    const operation = h.loop.operation.bind(h.loop);
+    h.loop.operation = async (run, signal) => {
+      const result = await operation(run, signal);
+      if (change === "busy") h.idle = false;
+      if (change === "pending") h.pending = true;
+      if (change === "generation") {
+        h.state.transition("paused");
+        h.state.transition("active");
+      }
+      return result;
+    };
+    h.fire("agent_settled", { aborted: false });
+    await until(() => existsSync(h.file("checked")) && !h.state.opAbortController, "deferred audit returned", 5000);
+    assert.ok(existsSync(h.file("checked")));
+    assert.equal(h.goal.status, "active");
+    assert.equal(h.goal.lastVerifyStatus, null);
+    assert.equal(h.goal.lastAccountedTurnId, null);
+    assert.equal(h.branch.length, writes);
+    assert.equal(h.sent.length, 1);
+  }
+});
+
+test("new input and run starts abort a deferred verification without publishing stale decisions", async t => {
+  for (const event of ["input", "before_agent_start", "agent_start"]) {
+    const h = new Host(t);
+    await h.command("--verify 'test -f armed && echo $$ > pid && exec sleep 30' task");
+    await h.turn();
+    await yieldToExternal(h, foreignSteer);
+    writeFileSync(h.file("armed"), "ready");
+    const writes = h.branch.length;
+    const operation = t.mock.method(h.loop, "operation");
+    h.fire("agent_settled", { aborted: false });
+    await waitForFile(h.file("pid"));
+    const signal = h.state.opAbortController!.signal;
+    h.fire(event, { messageType: "user", prompt: "more input" });
+    assert.ok(signal.aborted, event);
+    await operation.mock.calls[0].result;
+    await nextTick();
+    assert.equal(h.state.opAbortController, undefined);
+    assert.equal(h.goal.lastAccountedTurnId, null);
+    assert.equal(h.goal.lastVerifyStatus, null);
+    assert.equal(h.branch.length, writes);
+    assert.equal(h.triggers.length, 1);
+  }
+});
+
+test("recovery tools, stale or failed update results and rotation disarm pending blockers", async t => {
+  for (const scenario of ["tail", "recovery", "stale", "failed", "rotate"]) {
+    const h = new Host(t);
+    await h.command("task");
+    if (scenario === "rotate") h.state.forceWaveNextTurn = true;
+    const decision = await updateTurn(h, { block: true, after: scenario === "tail" ? "bash" : undefined });
+    if (scenario === "rotate") assert.ok(waveDraft(decision));
+    if (scenario === "recovery") await h.turn(toolRequest(), { tools: [toolResult("read")] });
+    if (scenario === "stale" || scenario === "failed") {
+      await h.turn(toolRequest(), { tools: [toolResult("update_goal", scenario === "failed")] });
+    }
+    await h.turn();
+    assert.equal((await h.settle())?.continue, true, scenario);
+    assert.equal(h.goal.status, "active");
+  }
+});
+
 test("TUI requests consent for replacement and RPC, print and JSON never open a prompt", async t => {
   for (const mode of ["tui", "rpc", "print", "json"] as const) {
     const h = new Host(t, mode);
@@ -842,6 +1183,101 @@ test("session_start syncs changed virtual metadata without a model switch or a s
   assert.deepEqual(h.branch, []);
 });
 
+test("status commands use registry windows, preserve headers and distinguish catalog from routed usage", async t => {
+  const h = new Host(t);
+  h.ctx.model = { ...model, api: "pi-virtual", id: `${model.id}-persistent`, contextWindow: 272000 };
+  h.ctx.modelRegistry.find = () => ({ ...model, contextWindow: 1e6 });
+  h.settings = { compaction: { reserveTokens: 200000 } };
+  h.useTokens(1000, 128000);
+  await h.command("status");
+  assert.match(h.notices.at(-1)!, /^No goal is set.*\nContext 1K\/128K \(next model 1M\) · Pi compact >800K\nStatus bar/);
+  await h.command("task");
+  await h.command("status", "persist");
+  assert.match(h.notices.at(-1)!, /^Persistent .*\nWire .*\nDeadline .*\nLedger .*\nContext .*\(next model 1M\) · Wave >=680K \(auto\) · Pi compact >800K/);
+  h.ctx.model = { ...h.ctx.model, id: "foreign", contextWindow: 1e6 };
+  h.settings = { compaction: { reserveTokens: 0 } };
+  h.useTokens(null, 1e6);
+  h.branch.push({ type: "message", message: assistant("", "error") });
+  await h.command("status");
+  assert.match(h.notices.at(-1)!, /Context unknown\/1M \(catalog\) · Wave >=850K \(auto, catalog\) · Pi compact >1M \(catalog\)/);
+  h.branch.push({ type: "message", message: assistant() });
+  await h.command("status", "persist");
+  assert.match(h.notices.at(-1)!, /\(auto, observed\)/);
+  h.useTokens(1000, 128000);
+  for (const command of ["goal", "persist"]) {
+    await h.command("status", command);
+    const notice = h.notices.at(-1)!;
+    assert.match(notice, /Context 1K\/128K \(catalog 1M; router-dependent\) · Wave >=108.8K \(auto, observed\) · Pi compact >128K \(observed\)/);
+    assert.doesNotMatch(notice, /Wave >=850K|Pi compact >1M/);
+  }
+});
+
+test("foreign route provenance ignores assistants dropped from the current projection by compaction", async t => {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const h = new Host(t);
+  const manager = SessionManager.inMemory(h.cwd);
+  bindSession(h, manager);
+  h.ctx.model = { ...model, api: "pi-virtual", id: "foreign", contextWindow: 1e6 };
+  h.settings = { compaction: { reserveTokens: 0 } };
+  h.useTokens(1000, 1e6);
+  const prior = manager.appendMessage(assistant());
+  await h.command("status");
+  assert.match(h.notices.at(-1)!, /Pi compact >1M \(observed\)/);
+  manager.appendCompaction("summarized", null, 1000);
+  assert.ok(manager.getBranch().some(entry => entry.id === prior));
+  assert.ok(!manager.buildSessionProjection().messages.some(message => message.role === "assistant"));
+  h.useTokens(null, 1e6);
+  const catalog = /Context unknown\/1M \(catalog\) · Pi compact >1M \(catalog\)/;
+  await h.command("status");
+  assert.match(h.notices.at(-1)!, catalog);
+  manager.appendMessage(assistant("", "failed route"));
+  manager.appendMessage({ ...assistant(), stopReason: "aborted" });
+  await h.command("status", "persist");
+  assert.match(h.notices.at(-1)!, catalog);
+  manager.appendMessage(assistant());
+  await h.command("status", "persist");
+  assert.match(h.notices.at(-1)!, /Pi compact >1M \(observed\)/);
+});
+
+test("override warnings follow session and model transitions but not repeat status or tree navigation", async t => {
+  const h = new Host(t);
+  const alias = { ...model, api: "pi-virtual", id: `${model.id}-persistent` } as const;
+  const physical = { reserveTokens: 0 };
+  const compaction = { reserveTokens: 40000, modelOverrides: { [`openai/${model.id}`]: physical } };
+  h.settings = { compaction };
+  const warnings = () => h.notices.filter(text => text.includes("compaction.modelOverrides"));
+  h.ctx.model = alias;
+  h.fire("session_start", { reason: "startup" });
+  assert.ok(warnings()[0].endsWith(`"openai/${alias.id}": { "reserveTokens": 0 }`));
+  await h.command("task");
+  await h.command("on", "persist");
+  await h.command("status", "persist");
+  h.fire("session_tree");
+  await h.command("status");
+  assert.equal(warnings().length, 1);
+  physical.reserveTokens = 10000;
+  await h.command("status");
+  assert.equal(warnings().length, 2);
+  compaction.reserveTokens = 10000;
+  await h.command("status", "persist");
+  compaction.reserveTokens = 40000;
+  await h.command("on", "persist");
+  assert.equal(warnings().length, 3);
+  h.state.setPersistent(null);
+  h.fire("model_select", { model }); // event, not the old ctx.model, is authoritative
+  assert.equal(h.state.persistent.origin, null);
+  h.fire("model_select", { model: alias });
+  assert.equal(warnings().length, 4);
+  h.ctx.sessionManager.getSessionId = () => "next";
+  h.fire("session_tree");
+  assert.equal(warnings().length, 5);
+  h.fire("session_start", { reason: "resume" });
+  assert.equal(warnings().length, 6);
+  compaction.reserveTokens++;
+  await h.command("--replace new task");
+  assert.equal(warnings().length, 7);
+});
+
 test("30 consecutive single-tool turns preserve the default wave and the stable wire window", async t => {
   const h = new Host(t);
   await h.command("on", "persist");
@@ -871,6 +1307,175 @@ test("a multi-tool assistant turn counts once; wave-turns 15 opts back into the 
     assert.equal(!!draft, i === 15);
   }
   assert.deepEqual([h.goal.currentWave, h.goal.turnsInWave, h.goal.totalTurns], [2, 0, 15]);
+});
+
+test("successful final update_goal at turn 15 leaves exactly one natural evidence reply before settlement", async t => {
+  for (const block of [false, true]) {
+    for (const before of [undefined, "read", "bash"] as const) {
+      const h = new Host(t);
+      writeFileSync(h.file("report"), "existing evidence");
+      await h.command("--wave-turns 15 --deliverable report task");
+      for (let i = 1; i < 15; i++) await h.turn(toolRequest([`call-${i}`]), { tools: 1 });
+      const decision = await updateTurn(h, { block, before });
+      assert.equal(waveDraft(decision), undefined);
+      assert.equal(decision?.continue, undefined);
+      assert.equal(snapshot(decision).goal?.turnsInWave, 15);
+      await h.turn(assistant("Current evidence"));
+      assert.deepEqual([h.goal.currentWave, h.goal.turnsInWave, h.goal.totalTurns], [1, 16, 16]);
+      assert.equal(snapshot(await h.settle()).goal?.status, block ? "blocked" : "complete");
+      assert.equal(h.goal.blocker, block ? blocked.reason : null);
+    }
+  }
+});
+
+test("failed, cancelled, stale, over-cap, non-final and forced update_goal turns still rotate", async t => {
+  for (const kind of ["failed", "cancelled", "stale", "over", "mixed", "forced"] as const) {
+    const h = new Host(t);
+    await h.command(`--wave-turns 1 ${kind === "failed" ? "--deliverable missing" : ""} work`);
+    if (kind === "cancelled") assert.equal((await h.update()).isError, false);
+    if (kind === "over") h.goal.turnsInWave = 1;
+    if (kind === "forced") {
+      h.idle = false;
+      await h.command("wave");
+    }
+    const outcome = kind === "failed" || kind === "cancelled" || kind === "stale" ? kind : undefined;
+    const decision = await updateTurn(h, { outcome, after: kind === "mixed" ? "bash" : undefined });
+    assert.ok(waveDraft(decision), kind);
+    assert.equal(h.goal.currentWave, 2, kind);
+  }
+});
+
+test("reply deferral requires strict positive headroom for both context and turn waves", async t => {
+  for (const [enabled, reserveTokens, tokens, rotate] of [
+    [true, 100000, 1, true], [true, 100001, null, true], [true, 20000, 80000, true],
+    [true, 20000, 80001, true], [true, 20000, 79999, false], [true, 20000, null, false],
+    [false, 200000, 99999, false], [false, 200000, 100000, true], [false, 0, null, false],
+  ] as const) {
+    const h = new Host(t);
+    await h.command("--wave-turns 1 task");
+    h.settings = { compaction: { enabled, reserveTokens } };
+    h.useTokens(tokens);
+    assert.equal(!!waveDraft(await updateTurn(h)), rotate, `${enabled}/${reserveTokens}/${tokens}`);
+  }
+  for (const tokens of [79999, 80000]) {
+    const h = new Host(t);
+    await h.command("--wave-context 75% task");
+    h.settings = { compaction: { reserveTokens: 20000 } };
+    h.useTokens(tokens);
+    assert.equal(!!waveDraft(await updateTurn(h)), tokens === 80000);
+  }
+  const h = new Host(t);
+  await h.command("--wave-turns 1 task");
+  h.usage = undefined;
+  assert.equal(waveDraft(await updateTurn(h)), undefined);
+});
+
+async function deferWave(h: Host, flags: string) {
+  writeFileSync(h.file("report"), "evidence");
+  await h.command(`${flags} --deliverable report task`);
+  if (flags.includes("--wave-context")) h.useTokens(75000);
+  const first = await updateTurn(h);
+  assert.equal(waveDraft(first), undefined);
+  assert.equal(first?.continue, undefined);
+  assert.equal(h.goal.status, "active");
+  assert.equal(h.goal.verifiedCompleteGen, h.state.goalGeneration);
+}
+
+test("a deferred wave remains mandatory after native compaction, lost evidence or an extra tool turn", async t => {
+  for (const flags of ["--wave-turns 1", "--wave-context auto"]) {
+    for (const tokens of [null, 1]) {
+      for (const extraTool of [true, false]) {
+        const h = new Host(t);
+        await deferWave(h, flags);
+        h.fire("session_compact", { fromExtension: false });
+        h.useTokens(tokens);
+        if (extraTool) assert.ok(waveDraft(await updateTurn(h)));
+        else {
+          rmSync(h.file("report"));
+          await h.turn();
+          assert.ok(waveDraft(await h.settle()));
+          assert.equal(h.goal.lastVerifyStatus, "fail");
+        }
+        assert.equal(h.goal.currentWave, 2);
+        assert.equal(h.goal.status, "active");
+      }
+    }
+  }
+});
+
+test("final wave allows a valid complete or blocked settlement but never bypasses max_waves", async t => {
+  for (const flags of ["--wave-turns 1", "--wave-context auto"]) {
+    for (const kind of ["complete", "blocked", "lost", "extra"]) {
+      const h = new Host(t);
+      if (kind === "blocked") {
+        await h.command(`--waves 1 ${flags} work`);
+        h.useTokens(75000);
+        assert.equal((await updateTurn(h, { block: true }))?.continue, undefined);
+      } else await deferWave(h, `--waves 1 ${flags}`);
+      h.fire("session_compact", { fromExtension: false });
+      h.useTokens(null);
+      if (kind === "lost") rmSync(h.file("report"));
+      if (kind === "extra") await h.turn(toolRequest(), { tools: 1 });
+      else {
+        await h.turn();
+        await h.settle();
+      }
+      const settled = kind === "complete" || kind === "blocked";
+      assert.equal(h.goal.status, settled ? kind : "budget_limited");
+      assert.equal(h.goal.budgetExceededReason, settled ? null : "max_waves");
+      assert.equal(h.goal.currentWave, 1);
+      assert.equal(h.aborted, kind === "extra" ? 1 : 0);
+    }
+  }
+});
+
+test("exhausted deferred wave outranks the progress breaker and refuses resume without more waves", async t => {
+  const h = new Host(t);
+  await deferWave(h, "--waves 1 --wave-turns 1 --no-progress 1");
+  rmSync(h.file("report"));
+  await h.turn(assistant("The report was present at the last check."));
+  const decision = await h.settle();
+  assert.equal(h.goal.lastVerifyStatus, "fail");
+  assert.equal(h.goal.noProgressStreak, 1);
+  assert.equal(snapshot(decision).goal?.status, "budget_limited");
+  assert.equal(h.goal.budgetExceededReason, "max_waves");
+  assert.equal(h.goal.blocker, null);
+  const starts = h.triggers.length;
+  await h.command("resume");
+  assert.equal(h.goal.status, "budget_limited");
+  assert.match(h.notices.at(-1)!, /Raise --waves above 1/);
+  assert.equal(h.triggers.length, starts);
+  await h.command("resume --waves 2");
+  assert.equal(h.goal.status, "active");
+  assert.equal(h.goal.maxWaves, 2);
+  assert.equal(h.triggers.length, starts + 1);
+});
+
+test("tool declarations recover before Turn 0 and the next snapshot but not after a hard stop or for unrelated work", async t => {
+  const h = new Host(t);
+  await h.command("--tokens 30 task");
+  const changes = t.mock.method(h.loop.pi, "setActiveTools");
+  const strip = () => { h.active = h.active.filter(name => name !== "update_goal"); };
+  strip();
+  h.begin(h.startMessage);
+  assert.equal(changes.mock.callCount(), 1);
+  assert.ok(h.active.includes("update_goal"));
+  await h.turn(toolRequest(), { tools: 1 });
+  assert.equal(changes.mock.callCount(), 1);
+  h.fire("turn_start");
+  strip();
+  await h.end(toolRequest(), { tools: 1 });
+  assert.equal(changes.mock.callCount(), 2);
+  assert.ok(h.active.includes("update_goal"));
+  strip();
+  await h.turn(toolRequest(), { tools: 1 });
+  assert.equal(h.goal.status, "budget_limited");
+  assert.deepEqual(h.active, ["read", "create_goal"]);
+  assert.equal(changes.mock.callCount(), 3);
+  h.fire("agent_settled", { aborted: true });
+  h.begin();
+  await h.turn(toolRequest(), { tools: 1 });
+  assert.equal(changes.mock.callCount(), 3);
 });
 
 async function checkAutoBoundary(h: Host, contextWindow: number, threshold: number) {
@@ -991,6 +1596,78 @@ test("competing compaction defers rotation at both boundaries without dropping d
   assert.equal(h.goal.totalContinuations, 1);
 });
 
+test("a passive custom note cannot suppress continuation when another extension proposes compaction", async t => {
+  const h = new Host(t);
+  await h.command("--wave-turns 1 task");
+  await h.turn();
+  const note: AgentMessage = { role: "custom", customType: "note", content: "passive note", display: false, timestamp: 1 };
+  await yieldToExternal(h, note, [upstream, compaction]);
+  h.branch.push(upstream, compaction); // Pi commits the earlier handler's drafts before agent_settled.
+  const writes = h.branch.length;
+  h.fire("message_start", { message: note });
+  h.fire("agent_settled", { aborted: false });
+  await until(() => h.triggers.length === 2, "passive continuation");
+  assert.equal(h.branch.length, writes + 1);
+  assert.deepEqual(h.branch.at(-1), h.state.draft());
+  assert.equal(h.goal.totalContinuations, 1);
+  assert.equal(h.goal.currentWave, 1);
+  assert.equal(h.state.forceWaveNextTurn, true);
+  assert.equal(h.triggers.length, 2);
+  assert.equal(h.startMessage.details.kind, "continuation");
+  h.begin(h.startMessage);
+  assert.ok(waveDraft(await h.turn(toolRequest(), { tools: 1 })));
+  assert.equal(h.goal.currentWave, 2);
+  assert.equal(h.state.forceWaveNextTurn, false);
+});
+
+test("repeating passive notes force rotation on a text-only turn before exhausting max_waves", async t => {
+  const h = new Host(t);
+  await h.command("--waves 2 --wave-turns 1 --no-progress 5 task");
+  await h.turn();
+  await yieldToExternal(h, foreignSteer);
+  h.fire("agent_settled", { aborted: false });
+  await until(() => h.triggers.length === 2, "wave continuation");
+  h.begin(h.startMessage);
+  const rotation = await h.turn();
+  assert.ok(waveDraft(rotation));
+  assert.equal(rotation?.continue, true);
+  assert.equal(h.goal.currentWave, 2);
+  assert.equal(h.state.forceWaveNextTurn, false);
+  await h.turn();
+  await yieldToExternal(h, foreignSteer);
+  h.fire("agent_settled", { aborted: false });
+  await until(() => h.goal.status !== "active", "final wave limit");
+  assert.equal(h.goal.status, "budget_limited");
+  assert.equal(h.goal.budgetExceededReason, "max_waves");
+  assert.equal(h.triggers.length, 2);
+});
+
+test("forced text-only rotation preserves a valid completion or blocker for settlement", async t => {
+  for (const block of [true, false]) {
+    const h = new Host(t);
+    await h.command("task");
+    await updateTurn(h, { block });
+    h.state.forceWaveNextTurn = true;
+    assert.equal(waveDraft(await h.turn()), undefined);
+    assert.equal(snapshot(await h.settle()).goal?.status, block ? "blocked" : "complete");
+  }
+});
+
+test("passive deferred settlement enforces an exhausted wave cap without requesting a turn", async t => {
+  const h = new Host(t);
+  await h.command("--waves 1 --wave-turns 1 task");
+  await h.turn();
+  await yieldToExternal(h, foreignSteer);
+  h.fire("agent_settled", { aborted: false });
+  await until(() => h.goal.status !== "active", "passive wave limit");
+  assert.equal(h.goal.status, "budget_limited");
+  assert.equal(h.goal.budgetExceededReason, "max_waves");
+  assert.equal(h.sent.at(-1)?.message.details.kind, "budget_limited");
+  assert.equal(h.sent.at(-1)?.triggerTurn, false);
+  assert.equal(h.triggers.length, 1);
+  assert.equal(h.aborted, 0);
+});
+
 test("manual wave works with auto-waves disabled and the wave cap stops mid-tool loops", async t => {
   const h = new Host(t);
   await h.command("--no-waves --max-turns 1 task");
@@ -999,9 +1676,10 @@ test("manual wave works with auto-waves disabled and the wave cap stops mid-tool
   assert.equal(h.goal.currentWave, 1);
   await h.command("wave");
   assert.equal(h.sent.at(-1)!.triggerTurn, true);
-  await h.turn();
-  const manual = await h.settle([upstream]);
+  const manual = await h.turn(assistant(), { entries: [upstream] });
+  assert.deepEqual(manual?.entries?.[0], upstream);
   assert.equal(manual?.entries?.[1].type, "compaction");
+  assert.equal(manual?.continue, true);
   assert.equal(h.goal.currentWave, 2);
   await h.command("--replace --waves 1 other");
   h.useTokens(90000);
@@ -1055,7 +1733,9 @@ test("automatic compaction injects the contract on the immediate overflow retry 
 
 const evidence = "verification ".repeat(200) + "unique-final-marker";
 const pointer = { tool: "bash", path: "logs/previous.log", savedBytes: 7000 };
-const checkpoint = { role: "compactionSummary", summary: "same", timestamp: 42, tokensBefore: 1000 };
+const checkpoint = { role: "compactionSummary", summary: "same", tokensBefore: 1000, timestamp: 42 } as const;
+const nativeEntry = { type: "compaction", id: "current", summary: "same", tokensBefore: 1000, timestamp: new Date(42).toISOString() };
+const unscannable = new Proxy([], { get: () => assert.fail("must not scan unrelated activity") });
 
 async function assertUnrelatedTurn(h: Host) {
   h.fire("turn_start");
@@ -1083,8 +1763,7 @@ test("multi-turn U ignores deferred persistent B across native compaction and de
   await h.command("--persistent --verify 'touch checked; false' private-B");
   assert.equal(h.state.persistent.origin, "goal");
   await assertUnrelatedTurn(h);
-  const branchEntries = new Proxy([], { get: () => assert.fail("must not scan unrelated activity") });
-  assert.equal(h.fire("session_before_compact", { ...beforeCompact, branchEntries }), undefined);
+  assert.equal(h.fire("session_before_compact", { ...beforeCompact, branchEntries: unscannable }), undefined);
   h.fire("session_compact", { fromExtension: false, reason: "threshold" });
   await assertUnrelatedTurn(h);
   assert.equal(await h.settle(), undefined);
@@ -1288,6 +1967,8 @@ test("native compaction freezes full evidence and prepared activity once, even o
   const h = new Host(t);
   await h.command("--verify false --deliverable report --wall 1h --tokens 50k inspect <files>");
   setEvidence(h);
+  // With projection available, prepared activity must not trigger a raw branch rescan.
+  h.ctx.sessionManager.buildSessionProjection = () => ({ entries: [], messages: [], thinkingLevel: "low", model: null });
   const scan = t.mock.method(h.ctx.sessionManager, "getBranch");
   const branchEntries = [invocation("prepared")];
   assert.equal(h.fire("session_before_compact", { branchEntries, signal: new AbortController().signal }), undefined);
@@ -1312,25 +1993,24 @@ test("native compaction freezes full evidence and prepared activity once, even o
   assert.equal(contractData(compactContract(h)).recentTools, undefined);
 });
 
-test("idle, paused and extension compactions never scan the branch or inject a contract", async t => {
+test("idle, complete and extension compactions never scan activity or inject a contract", async t => {
   const h = new Host(t);
   const scan = t.mock.method(h.ctx.sessionManager, "getBranch");
-  const before = { signal: new AbortController().signal, branchEntries: new Proxy([], {
-    get: () => assert.fail("must not prepare idle activity"),
-  }) };
-  for (const action of ["idle", "active", "paused"]) {
+  const before = { ...beforeCompact, branchEntries: unscannable };
+  for (const action of ["idle", "active", "complete"]) {
     if (action === "active") await h.command("--persistent task");
-    if (action === "paused") await h.command("pause");
+    if (action === "complete") h.state.transition("complete");
     if (action !== "active") h.fire("session_before_compact", before);
     h.request();
     h.fire("session_compact", { fromExtension: action === "active" });
     assert.equal(scan.mock.callCount(), 0);
     assert.equal(h.loop.wire.controls.activeWindow, false);
     assert.equal(h.fire("context", { messages: [checkpoint] }), undefined);
+    scan.mock.resetCalls();
   }
 });
 
-test("failed, aborted, stale, switched and consumed preparations fall back between the two latest compactions", async t => {
+test("missing preparations fall back between compactions but stale preparations forbid rebinding", async t => {
   for (const reason of ["session_compact_failed", "session_before_switch", "session_start", "session_tree",
     "session_shutdown", "aborted", "different-session", "replaced", "extension"]) {
     const h = new Host(t);
@@ -1342,9 +2022,204 @@ test("failed, aborted, stale, switched and consumed preparations fall back betwe
     if (reason === "extension") h.fire("session_compact", { fromExtension: true });
     if (reason.startsWith("session_")) h.fire(reason, { reason: "resume" });
     h.branch.push(invocation("old"), compaction, invocation("fresh"), compaction, upstream, invocation("post"));
+    const scan = t.mock.method(h.ctx.sessionManager, "getBranch");
     h.fire("session_compact", { fromExtension: false });
-    assert.deepEqual(contractData(compactContract(h)).recentTools,
-      [{ tool: "probe", callId: "fresh", status: "unresolved" }], reason);
+    if (reason === "different-session" || reason === "replaced") {
+      assert.equal(scan.mock.callCount(), 0);
+      assert.equal(h.fire("context", { messages: [checkpoint] }), undefined);
+    } else {
+      assert.deepEqual(contractData(compactContract(h)).recentTools,
+        [{ tool: "probe", callId: "fresh", status: "unresolved" }], reason);
+    }
+  }
+});
+
+function bindSession(h: Host, manager: SessionManager) {
+  h.ctx.sessionManager = manager;
+  h.loop.pi.appendEntry = (kind, data) => { manager.appendCustomEntry(kind, data); };
+}
+
+function savedAnchor(manager: SessionManager) {
+  const entry = manager.getBranch().reverse().find(e => e.type === "custom" && e.customType === CONTRACT_ANCHOR_TYPE);
+  assert.equal(entry?.type, "custom");
+  assert.ok(isValidContractAnchor(entry.data));
+  return entry.data;
+}
+
+function projectedContracts(h: Host) {
+  const messages = h.ctx.sessionManager.buildSessionProjection().messages.filter(m => m.role !== "system");
+  const result = h.fire<ContextEvent | undefined>("context", { messages });
+  return (result?.messages ?? messages).flatMap(m => m.role === "custom" && m.customType === CONTRACT ? [m.content] : []);
+}
+
+test("durable anchor survives reload and resume without re-rendering long verified Unicode goals", async t => {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const h = new Host(t);
+  const manager = SessionManager.inMemory(h.cwd);
+  bindSession(h, manager);
+  manager.appendMessage({ role: "system", content: "policy", timestamp: 1 });
+  const objective = "a".repeat(17001) + " <проверить> 🛠️";
+  await h.command(`--verify 'echo one' --verify 'echo two' ${objective}`);
+  setEvidence(h);
+  manager.appendCompaction("summary", null, 10);
+  h.fire("session_compact", { fromExtension: false });
+  const { content } = savedAnchor(manager);
+  assert.ok(content.includes("unique-final-marker"));
+  assert.ok(!content.includes("<проверить>"));
+  assert.equal(contractData(content).objective, objective);
+  assert.deepEqual(contractData(content).checks, ["echo one", "echo two"]);
+  assert.deepEqual(projectedContracts(h), [content]);
+  h.goal.lastVerifySummary = "changed after compaction";
+  h.loop.persist(h.ctx);
+  manager.appendCustomEntry(CONTRACT_ANCHOR_TYPE, { ...savedAnchor(manager), content: "broken\0" });
+  const restarted = new Host(t);
+  bindSession(restarted, manager);
+  restarted.fire("session_start", { reason: "reload" });
+  assert.equal(restarted.goal.status, "paused");
+  assert.deepEqual(projectedContracts(restarted), []);
+  await restarted.command("resume");
+  assert.ok(!restarted.startMessage.content.includes("unique-final-marker"));
+  assert.deepEqual(projectedContracts(restarted), [content]);
+  const edited = manager.buildSessionProjection().messages.map(m => m.role === "compactionSummary" ? { ...m, summary: "edited" } : m);
+  assert.equal(restarted.fire("context", { messages: edited }), undefined);
+  assert.deepEqual(projectedContracts(restarted), [content]);
+});
+
+test("tree and fork isolate identical summaries; an actual wave draft supersedes RAM and disk without session_compact", async t => {
+  const h = new Host(t);
+  const { manager } = await compactWithGuard(h, null);
+  const { content, compactionId } = savedAnchor(manager);
+  const leaf = manager.getLeafId()!;
+  assert.deepEqual(projectedContracts(h), [content]);
+  manager.branch(compactionId);
+  h.fire("session_tree");
+  assert.deepEqual(projectedContracts(h), []);
+  manager.branch(leaf);
+  h.fire("session_tree");
+  assert.deepEqual(projectedContracts(h), [content]);
+  // Same summary, token count and timestamp (hence same digest), new id.
+  const boundary = manager.getEntry(compactionId);
+  assert.equal(boundary?.type, "compaction");
+  t.mock.method(Date, "now", () => Date.parse(boundary.timestamp));
+  const duplicate = manager.appendCompaction(boundary.summary, null, boundary.tokensBefore);
+  const entry = manager.getEntry(duplicate);
+  assert.equal(entry?.type, "compaction");
+  entry.timestamp = boundary.timestamp;
+  const summary = manager.buildSessionProjection().messages.find(m => m.role === "compactionSummary");
+  assert.equal(anchorDigest(summary), savedAnchor(manager).digest);
+  assert.deepEqual(projectedContracts(h), []);
+  manager.branch(leaf);
+  h.fire("session_tree");
+  assert.deepEqual(projectedContracts(h), [content]);
+  const observer = new Host(t);
+  bindSession(observer, manager);
+  observer.fire("session_start", { reason: "startup" });
+  assert.deepEqual(projectedContracts(observer), [content]);
+  h.goal.maxTurnsPerWave = 1;
+  const draft = waveDraft(await h.turn(toolRequest(), { tools: 2 }));
+  assert.ok(draft);
+  manager.appendCompaction(draft.summary, draft.firstKeptEntryId, 120, draft.details, true);
+  assert.deepEqual(projectedContracts(observer), []);
+  observer.fire("session_start", { reason: "startup" });
+  assert.deepEqual(projectedContracts(observer), []);
+  for (const target of [leaf, compactionId]) {
+    const previous = manager.getSessionId();
+    manager.createBranchedSession(target);
+    assert.notEqual(manager.getSessionId(), previous);
+    observer.fire("session_start", { reason: "fork" });
+    assert.deepEqual(projectedContracts(observer), target === leaf ? [content] : []);
+  }
+});
+
+test("manual compaction persists all unfinished statuses but injects only during an active pursuit", async t => {
+  for (const status of ["paused", "blocked", "budget_limited", "usage_limited"] as const) {
+    const h = new Host(t);
+    await h.command("task");
+    h.state.transition(status);
+    h.fire("session_before_compact", { ...beforeCompact, reason: "manual", branchEntries: [invocation("ours")] });
+    h.branch.push(nativeEntry);
+    h.fire("session_compact", { fromExtension: false });
+    const entry = h.branch.at(-2);
+    assert.ok(isRecord(entry) && entry.customType === CONTRACT_ANCHOR_TYPE && isValidContractAnchor(entry.data));
+    assert.equal(entry.data.digest, anchorDigest(checkpoint));
+    assert.ok(entry.data.content.includes("ours"));
+    assert.equal(h.fire("context", { messages: [checkpoint] }), undefined);
+    h.fire("session_start", { reason: "startup" });
+    assert.equal(h.goal.status, status);
+    await h.command("resume");
+    assert.equal(compactContract(h), entry.data.content);
+  }
+});
+
+test("an unrelated run can compact paused A without collecting its own tools or seeing A", async t => {
+  const h = new Host(t);
+  await h.command("private-A");
+  await h.command("pause");
+  h.begin();
+  h.fire("session_before_compact", { ...beforeCompact, branchEntries: unscannable });
+  h.branch.push(invocation("unrelated"), nativeEntry);
+  h.fire("session_compact", { fromExtension: false });
+  assert.equal(h.fire("context", { messages: [checkpoint] }), undefined);
+  h.fire("agent_settled", { aborted: false });
+  await h.command("resume");
+  const data = contractData(compactContract(h));
+  assert.equal(data.objective, "private-A");
+  assert.equal(data.recentTools, undefined);
+});
+
+test("manual preparation binds A across mid-compact resume but never rebinds a replacement or a deferred goal", async t => {
+  for (const action of ["resume", "replace", "clear", "deferred", "deferred-paused"]) {
+    const h = new Host(t);
+    const deferred = action.startsWith("deferred");
+    if (!deferred) {
+      await h.command("private-A");
+      await h.command("pause");
+    }
+    const release = holdIdle(h);
+    if (deferred) {
+      h.begin();
+      await h.command("private-B");
+    }
+    h.fire("session_before_compact", { ...beforeCompact, reason: "manual",
+      branchEntries: deferred ? unscannable : [invocation("A-only")] });
+    if (action === "replace") await h.command("--replace private-B");
+    if (action === "replace" || action === "deferred-paused") await h.command("pause");
+    if (action === "resume" || action === "clear") await h.command(action);
+    h.branch.push(invocation("foreign"), nativeEntry);
+    const scan = t.mock.method(h.ctx.sessionManager, "getBranch");
+    h.fire("session_compact", { fromExtension: false });
+    if (action !== "resume") {
+      assert.equal(scan.mock.callCount(), 0);
+      assert.ok(!h.branch.some(e => isRecord(e) && e.customType === CONTRACT_ANCHOR_TYPE));
+    }
+    assert.equal(h.fire("context", { messages: [checkpoint] }), undefined);
+    if (deferred) h.fire("agent_settled", { aborted: false });
+    await release();
+    if (h.goal?.status === "paused") await h.command("resume");
+    if (action === "resume") assert.match(compactContract(h), /A-only/);
+    else assert.equal(h.fire("context", { messages: [checkpoint] }), undefined);
+  }
+});
+
+test("ENOSPC on either or both compaction writes preserves RAM, syncs and warns once", async t => {
+  for (const failures of [[CONTRACT_ANCHOR_TYPE], [STATE_TYPE], [CONTRACT_ANCHOR_TYPE, STATE_TYPE]]) {
+    const h = new Host(t);
+    await h.command("task");
+    h.branch.push(nativeEntry);
+    const attempts: string[] = [];
+    const statuses = h.statuses.length;
+    h.loop.pi.appendEntry = (customType, data) => {
+      assert.match(compactContract(h), /task/); // even the first I/O sees an initialized RAM anchor
+      attempts.push(customType);
+      if (failures.includes(customType)) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      h.branch.push({ type: "custom", customType, data });
+    };
+    h.fire("session_compact", { fromExtension: false });
+    assert.deepEqual(attempts, [CONTRACT_ANCHOR_TYPE, STATE_TYPE]);
+    assert.equal(h.statuses.length, statuses + 1);
+    assert.equal(h.notices.length, 1);
+    assert.match(h.notices[0], /Disk persistence failed.*In-memory state.*\/reload or restart.*not guaranteed/);
+    assert.match(compactContract(h), /task/);
   }
 });
 
@@ -1378,24 +2253,25 @@ async function settleWave(h: Host, entries: SessionBoundaryDraft[]) {
   return h.settle(entries);
 }
 
-const GUARD = "darkfactory-compaction-guard";
+const GUARD = "external-compaction-guard";
+const SKILLS_GUARD = "custom-skill-restore";
 const CONTRACT = "pi-persistent-contract";
 
 // The companion's context hook counts projected contributions up to its own
 // checkpoint (not the goal's insertion point). No host extension is loaded.
-function guardContext({ messages }: ContextEvent, ctx: ExtensionContext) {
+function guardContext({ messages }: ContextEvent, ctx: ExtensionContext, name: string) {
   if (!messages.some(m => m.role === "compactionSummary")) return;
   const { entries } = ctx.sessionManager.buildSessionProjection();
   const compaction = entries[0]?.sourceEntry;
   if (compaction?.type !== "compaction") return;
   let position = 0;
   for (const { sourceEntry, messages: contribution } of entries) {
-    if (sourceEntry.type === "custom" && sourceEntry.customType === GUARD &&
+    if (sourceEntry.type === "custom" && sourceEntry.customType === name &&
         (sourceEntry.data as { compactionId: string }).compactionId === compaction.id) {
-      const result = messages.filter(m => m.role !== "custom" || m.customType !== GUARD);
+      const result = messages.filter(m => m.role !== "custom" || m.customType !== name);
       while (result[position]?.role === "toolResult") position++;
       result.splice(position, 0, {
-        role: "custom", customType: GUARD, display: false, timestamp: Date.parse(sourceEntry.timestamp),
+        role: "custom", customType: name, display: false, timestamp: Date.parse(sourceEntry.timestamp),
         content: "[COMPACTION BOUNDARY] The retained messages above predate compaction. Re-read active files.",
         details: sourceEntry.data,
       });
@@ -1409,12 +2285,38 @@ function guardContext({ messages }: ContextEvent, ctx: ExtensionContext) {
 test("minimal projections still skip tool results and a preceding guard without duplicating the contract", async t => {
   const h = new Host(t);
   await h.command("work");
+  h.branch.push(nativeEntry);
   h.fire("session_compact", { fromExtension: false });
-  const messages = [checkpoint, { role: "toolResult" }, { role: "custom", customType: GUARD }, assistant()];
+  const guard = { role: "custom", customType: GUARD, display: false, details: { compactionId: nativeEntry.id } };
+  const messages = [checkpoint, { role: "toolResult" }, guard, assistant()];
   const projected = h.fire<ContextEvent>("context", { messages });
   assert.deepEqual(projected.messages.map(m => m.role === "custom" ? m.customType : m.role),
     ["compactionSummary", "toolResult", GUARD, CONTRACT, "assistant"]);
   assert.equal(h.fire("context", projected), undefined);
+});
+
+test("only hidden guards tied to the current compaction move, preserving relative order and tool adjacency", async t => {
+  const h = new Host(t);
+  await h.command("guarded");
+  h.branch.push(nativeEntry);
+  h.fire("session_compact", { fromExtension: false });
+  const hidden = { role: "custom", display: false, customType: "other", timestamp: checkpoint.timestamp, content: "hidden" };
+  const current = { ...hidden, details: { compactionId: nativeEntry.id } };
+  const stale = { ...current, details: { compactionId: "old" } };
+  const visible = { ...current, display: true };
+  const own = { ...current, customType: EVENT_TYPE };
+  const guards = [GUARD, SKILLS_GUARD].map(customType => ({ ...current, customType }));
+  const unrelated = [hidden, stale, visible, own];
+  const { messages } = h.fire<ContextEvent>("context", { messages: [checkpoint, ...unrelated] });
+  const contract = messages[1];
+  assert.ok(contract.role === "custom" && contract.customType === CONTRACT);
+  assert.deepEqual(messages.slice(2), unrelated);
+  const before = [{ role: "system", content: "head" }, checkpoint, hidden];
+  const pair = [toolRequest(), { role: "toolResult" }];
+  const input = [...before, contract, ...unrelated, guards[0], ...pair, guards[1], hidden];
+  const aligned = h.fire<ContextEvent>("context_with_system", { messages: input });
+  assert.deepEqual(aligned.messages, [...before, ...guards, contract, ...unrelated, ...pair, hidden]);
+  assert.equal(h.fire("context_with_system", aligned), undefined);
 });
 
 const codex: Model<"openai-codex-responses"> = {
@@ -1506,16 +2408,16 @@ test("late cancellation is restored only from the selected branch, never from a 
 async function compactWithGuard(h: Host, guardFirst: boolean | null, hidden = false) {
   const { SessionManager, ExtensionRunner, createExtensionRuntime } = await import("@earendil-works/pi-coding-agent");
   const manager = SessionManager.inMemory(h.cwd);
-  h.ctx.sessionManager = manager;
+  bindSession(h, manager);
   h.ctx.model = codex;
-  h.loop.pi.appendEntry = (kind, data) => { manager.appendCustomEntry(kind, data); };
   manager.appendMessage({ role: "system", content: "System instructions", timestamp: 1 });
   const oldId = manager.appendCompaction("same", null, 100);
   const kept = manager.appendMessage({ role: "user", content: "retained", timestamp: 2 });
   if (hidden) await retainedCancellation(h, manager);
   await h.command("--persistent inspect files");
   setEvidence(h);
-  manager.appendCustomEntry(GUARD, { compactionId: oldId, skills: [], documents: [] });
+  const name = hidden ? SKILLS_GUARD : GUARD;
+  manager.appendCustomEntry(name, { compactionId: oldId, skills: [], documents: [] });
   const omitted = manager.appendMessage(assistant("omitted"));
   manager.appendContextEdit(omitted, null);
   const callId = "call_read|fc_read";
@@ -1525,14 +2427,16 @@ async function compactWithGuard(h: Host, guardFirst: boolean | null, hidden = fa
   manager.appendMessage({ ...assistant("retained answer"), api: codex.api, provider: codex.provider });
   h.fire("session_before_compact", { branchEntries: manager.getBranch(), signal: new AbortController().signal });
   const id = manager.appendCompaction("same", kept, 100000);
-  const compactionEntry = manager.getEntry(id);
+  // Simulate Pi 1.10 finding the first entry by summary instead of the newest id.
+  const compactionEntry = manager.getEntry(oldId);
   assert.equal(compactionEntry?.type, "compaction");
   const appendGuard = () => {
     const compactionId = manager.buildSessionProjection().entries[0].sourceEntry.id;
-    manager.appendCustomEntry(GUARD, { compactionId, skills: [], documents: [] });
+    manager.appendCustomEntry(name, { compactionId, skills: [], documents: [] });
   };
   const guard = { path: "compaction-guard", handlers: new Map<string, unknown[]>([
-    ["context", [guardContext]], ["session_compact", [appendGuard]],
+    ["context", [(event: ContextEvent, ctx: ExtensionContext) => guardContext(event, ctx, name)]],
+    ["session_compact", [appendGuard]],
   ]) };
   const persistent = { path: "pi-persistent", handlers: new Map([...h.handlers].map(([name, fn]) => [name, [fn]])) };
   const ordered = guardFirst === null ? [persistent] : guardFirst ? [guard, persistent] : [persistent, guard];
@@ -1540,7 +2444,12 @@ async function compactWithGuard(h: Host, guardFirst: boolean | null, hidden = fa
     createExtensionRuntime(), h.cwd, manager, h.ctx.modelRegistry);
   runner.onError(error => assert.fail(error.error));
   await runner.emit({ type: "session_compact", compactionEntry, fromExtension: false, reason: "overflow", willRetry: true });
-  return { manager, runner };
+  const saved = savedAnchor(manager);
+  assert.equal(saved.compactionId, id);
+  const first = manager.buildSessionProjection().entries[0].messages;
+  assert.deepEqual(first.map(m => m.role), ["system", "compactionSummary"]);
+  assert.equal(saved.digest, anchorDigest(first[1]));
+  return { manager, runner, name };
 }
 
 test("filtered retained entries do not move the post-compaction contract without a guard", async t => {
@@ -1561,7 +2470,7 @@ async function checkGuardOrders(t: TestContext, hidden: boolean) {
   const byOrder: string[][] = [];
   for (const guardFirst of [true, false]) {
     const h = new Host(t);
-    const { manager, runner } = await compactWithGuard(h, guardFirst, hidden);
+    const { manager, runner, name } = await compactWithGuard(h, guardFirst, hidden);
     const serialized: string[] = [];
     let previous: Cached | undefined;
     for (let i = 1; i <= 3; i++) {
@@ -1571,10 +2480,10 @@ async function checkGuardOrders(t: TestContext, hidden: boolean) {
       const messages = await runner.emitContext(projected);
       const roles = messages.map(m => m.role === "custom" ? m.customType : m.role);
       assert.deepEqual(roles.slice(0, 8), ["system", "compactionSummary", "user", "assistant", "toolResult", "assistant",
-        GUARD, CONTRACT]);
+        name, CONTRACT]);
       assert.deepEqual(roles.slice(8), Array(i - 1).fill(["assistant", "user"]).flat());
       assert.equal(roles.filter(r => r === CONTRACT).length, 1);
-      assert.equal(roles.filter(r => r === GUARD).length, 1);
+      assert.equal(roles.filter(r => r === name).length, 1);
       assert.deepEqual(await runner.emitContext(messages), messages);
       const payload = wire.payload(convertToLlm(messages));
       const body = h.fire<WireBody>("before_provider_request", { payload });
@@ -1718,6 +2627,101 @@ test("streaming abort pauses once, does not charge or send a continuation", asyn
   assert.equal(snapshot(result).goal?.status, "paused");
 });
 
+const prematureStream = "Stream ended before a terminal response event";
+
+async function failedRequest(h: Host, message: string, status?: number) {
+  await h.turn(assistant("", message), { status });
+  const decision = await h.settle();
+  assert.equal(decision?.continue, false);
+  h.fire("agent_settled", { aborted: false });
+  return snapshot(decision).goal!;
+}
+
+test("transient HTTP and stream failures enter bounded idle backoff, not a parallel continuation", async t => {
+  const messages = [prematureStream, "503 subscription_sharing_user_unavailable", "subscription_sharing_user_unavailable",
+    "OpenAI API error (502): Bad Gateway", "HTTP 504 Gateway Timeout", "Service temporarily unavailable", "UNAVAILABLE",
+    "rpc: 502 Bad Gateway", "proxy: 504 Gateway Timeout", "status_code=503", "Error Code 502: upstream", "HTTP/1.1 503",
+    "service_unavailable", "503: backend", "HTTP/2 502", "temporarily-unavailable"];
+  const cases: [string, number?][] = [["upstream", 502], ["upstream", 503], ["upstream", 504], [prematureStream, 200],
+    ["invalid_request_error", 503]];
+  for (const message of messages) cases.push([message]);
+  for (const [message, status] of cases) {
+    const h = new Host(t);
+    await h.command("task");
+    const goal = await failedRequest(h, message, status);
+    assert.equal(goal.status, "usage_limited", `${status}: ${message}`);
+    assert.equal(goal.quotaWaits, 1);
+    assert.ok(goal.nextRetryAt && goal.nextRetryAt > Date.now());
+    assert.ok(h.state.backoffTimer);
+    assert.equal(h.triggers.length, 1);
+  }
+});
+
+test("permanent HTTP, SSE and provider errors win over transient prose, not arbitrary numbers", async t => {
+  const mixed = `503 UNAVAILABLE temporarily unavailable overloaded ${prematureStream}`;
+  const errors = ["OpenAI API error (403): Service temporarily unavailable", "400 Bad Request: temporarily unavailable",
+    "Error Code 401: rate limit", "invalid_request_error: maximum allowed value is 503", "Limit exceeded: maximum allowed value is 503",
+    "Model foo is unavailable", "permission_error: overloaded", "not_found_error: 429", "authentication_error: UNAVAILABLE",
+    "HTTP/1.1 404: overloaded", "status-code:403 UNAVAILABLE", `invalid_request_error: ${prematureStream}`];
+  const cases: [string, number?][] = [400, 401, 403, 404].map(status => [mixed, status]);
+  for (const message of errors) cases.push([message], [message, 200]);
+  for (const [message, status] of cases) {
+    const h = new Host(t);
+    await h.command("task");
+    const goal = await failedRequest(h, message, status);
+    assert.equal(goal.status, "blocked", `${status}: ${message}`);
+    assert.equal(goal.quotaWaits, 0);
+    assert.equal(goal.nextRetryAt, null);
+    assert.equal(h.state.backoffTimer, undefined);
+  }
+});
+
+test("transient retry honors zero waits, cap exhaustion, Escape, input, pause and clear", async t => {
+  for (const action of ["zero", "exhaust", "escape", "input", "pause", "clear"]) {
+    const h = new Host(t, "tui");
+    await h.command(`--quota-waits ${action === "zero" ? 0 : 1} work`);
+    const goal = h.goal;
+    await h.turn(assistant("", "upstream"), { status: 503 });
+    await h.settle();
+    if (action === "exhaust") goal.nextRetryAt = Date.now();
+    h.fire("agent_settled", { aborted: false });
+    if (action !== "zero") assert.ok(h.state.backoffTimer);
+    if (action === "exhaust") {
+      await until(() => goal.status === "active", "transient retry");
+      await failedRequest(h, prematureStream, 200);
+      assert.equal(goal.quotaWaits, 1);
+    } else if (action === "escape") h.terminal!("\x1b");
+    else if (action === "input") h.fire("input");
+    else if (action !== "zero") await h.command(action);
+    assert.equal(h.state.backoffTimer, undefined, action);
+    if (action === "clear") assert.equal(h.state.goal, null);
+    else assert.equal(goal.nextRetryAt, null, action);
+    if (action === "zero" || action === "exhaust") assert.equal(goal.status, "usage_limited");
+  }
+});
+
+test("unrelated failures never retry or charge paused or deferred goals", async t => {
+  for (const deferred of [true, false]) {
+    const h = new Host(t);
+    if (!deferred) {
+      await h.command("A");
+      await h.command("pause");
+    }
+    const release = holdIdle(h);
+    h.begin();
+    if (deferred) await h.command("B");
+    const original = h.state.snapshot();
+    for (const status of [503, 200]) {
+      await h.turn(assistant("", prematureStream), { status });
+      assert.equal(await h.settle(), undefined);
+      assert.deepEqual(h.state.snapshot(), original);
+      assert.equal(h.state.backoffTimer, undefined);
+    }
+    h.fire("agent_settled", { aborted: false });
+    await release();
+  }
+});
+
 test("quota handoff settles immediately and every cancellation path clears its external timer", async t => {
   const clears = t.mock.method(globalThis, "clearTimeout");
   for (const action of ["input", "pause", "clear", "resume", "agent_start", "session_before_switch", "session_before_fork", "session_shutdown"]) {
@@ -1843,14 +2847,7 @@ test("quota retry wakes an idle goal once, respects exhaustion and ignores a bus
 });
 
 function slowGit(t: TestContext) {
-  const bin = mkdtempSync(path.join(os.tmpdir(), "slow-git-"));
-  const original = process.env.PATH;
-  writeFileSync(path.join(bin, "git"), "#!/bin/sh\necho $$ > git-pid\nexec sleep 30\n", { mode: 0o700 });
-  process.env.PATH = bin + path.delimiter + original;
-  t.after(() => {
-    process.env.PATH = original;
-    rmSync(bin, { recursive: true, force: true });
-  });
+  createExecutableShim(t, "git", "#!/bin/sh\necho $$ > git-pid\nexec sleep 30\n");
 }
 
 async function assertProbeGone(h: Host) {
@@ -2357,6 +3354,81 @@ test("verification is generation-fenced against replacement during a tool or a s
     assert.equal(h.goal.lastVerifyStatus, null);
     assert.equal(h.goal.falseDoneIntercepts, 0);
   }
+});
+
+async function proseReply(h: Host, text: string, read = false) {
+  if (read) await h.turn(toolRequest(["read"]), { tools: [toolResult("read")] });
+  await h.turn(assistant(text));
+  return h.settle();
+}
+
+test("only prose continuations prompt for completion or a concrete blocker instead of inventing work", async t => {
+  for (const flags of ["", "--verify false"]) {
+    const h = new Host(t);
+    await h.command(`${flags} task`);
+    assert.doesNotMatch(h.startMessage.content, /No automated checks/);
+    const result = await proseReply(h, "Not yet");
+    const message = result?.entries?.at(-1);
+    assert.equal(message?.type, "custom_message");
+    const hint = /No automated checks.*update_goal with status complete.*inventing extra work.*update_goal with status blocked.*concrete reason/;
+    assert.equal(hint.test(String(message.content)), !flags);
+  }
+});
+
+test("idle prose and unproven checks block after a baseline plus three rephrased settlements, even across waves", async t => {
+  for (const flags of ["", "--verify true", "--wave-turns 1 --waves 0"]) {
+    const h = new Host(t);
+    await h.command(`${flags} task`);
+    assert.equal(h.goal.lastWorkspaceFp, null);
+    for (const [index, text] of ["A", "B", "C", "D"].entries()) {
+      const result = await proseReply(h, text);
+      assert.equal(h.goal.noProgressStreak, 0);
+      assert.ok(h.goal.lastWorkspaceFpComplete);
+      assert.equal(result?.continue, index < 3, `${flags}/${index}`);
+      assert.equal(h.goal.status, index < 3 ? "active" : "blocked");
+      if (flags.includes("wave")) assert.equal(h.goal.currentWave, Math.min(index + 2, 4));
+      if (flags.includes("verify")) assert.equal(h.goal.lastVerifyStatus, null);
+      assert.equal(await h.settle(), undefined);
+    }
+    assert.match(h.goal.blocker!, /text-only/);
+  }
+});
+
+test("research, edits and generations reset the independent idle streak without mixing digest repetitions", async t => {
+  for (const action of ["read", "edit", "resume", "replace"]) {
+    const h = new Host(t);
+    await h.command("task");
+    await proseReply(h, "A", true);
+    await proseReply(h, "B");
+    await proseReply(h, "C");
+    if (action === "edit") writeFileSync(h.file("work"), "new");
+    if (action === "replace") await h.command("--replace new");
+    if (action === "resume") {
+      await h.command("pause");
+      await h.command("resume");
+    }
+    await proseReply(h, "C", action === "read");
+    assert.equal(h.goal.status, "active", action);
+    assert.equal(h.goal.noProgressStreak, action === "read" ? 1 : 0);
+    await proseReply(h, "D");
+    assert.equal(h.goal.status, "active");
+    if (action !== "resume") {
+      await proseReply(h, "E");
+      assert.equal(h.goal.status, "active");
+    }
+    await proseReply(h, "F");
+    assert.equal(h.goal.status, "blocked");
+  }
+});
+
+test("rotating a tool turn drops its work flag before the next idle settlement", async t => {
+  const h = new Host(t);
+  await h.command("--no-progress 1 task");
+  await proseReply(h, "baseline");
+  h.state.forceWaveNextTurn = true;
+  assert.ok(waveDraft(await h.turn(toolRequest(), { tools: 1 })));
+  await proseReply(h, "different");
+  assert.equal(h.goal.status, "blocked");
 });
 
 test("prose and empty replies block on repeat streaks, while changed work resets the digest", async t => {

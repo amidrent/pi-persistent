@@ -1,5 +1,6 @@
 export const STATE_TYPE = "pi-persistent";
 export const EVENT_TYPE = "pi-persistent-event";
+export const CONTRACT_ANCHOR_TYPE = "pi-persistent-contract-anchor";
 export const WAVE_SOURCE = "pi-persistent-wave";
 
 type WireMode = "auto" | "disabled" | "experimental";
@@ -89,6 +90,14 @@ export interface GoalState extends GoalConfig {
   verifiedCompleteGen: number | null;
   blocker: string | null;
   budgetExceededReason: BudgetReason | null;
+}
+
+export interface PersistedContractAnchor {
+  version: 1;
+  goalId: string;
+  compactionId: string;
+  digest: string;
+  content: string;
 }
 
 export interface PersistedSnapshot {
