@@ -48,7 +48,7 @@ type Tool = {
   execute(id: string, params: unknown, signal: AbortSignal | undefined, update: undefined, ctx: ExtensionContext):
     Promise<AgentToolResult<unknown>>;
 };
-type TurnOptions = { tools?: number; entries?: SessionBoundaryDraft[]; status?: number; noRequest?: boolean };
+type TurnOptions = { tools?: number | AgentMessage[]; entries?: SessionBoundaryDraft[]; status?: number; noRequest?: boolean };
 type Message = { customType: string; content: string; details: { kind: string; goalId: string; generation: number } };
 
 class Host {
@@ -174,7 +174,7 @@ class Host {
     this.id++;
     return this.fire("turn_end", {
       ...this.boundary(options.entries), messageEntryId: String(this.id), message,
-      toolResults: Array(options.tools ?? 0).fill({ role: "toolResult" }),
+      toolResults: Array.isArray(options.tools) ? options.tools : Array(options.tools ?? 0).fill({ role: "toolResult" }),
     });
   }
   boundary(entries: SessionBoundaryDraft[] = []) {
@@ -871,6 +871,83 @@ test("a multi-tool assistant turn counts once; wave-turns 15 opts back into the 
     assert.equal(!!draft, i === 15);
   }
   assert.deepEqual([h.goal.currentWave, h.goal.turnsInWave, h.goal.totalTurns], [2, 0, 15]);
+});
+
+async function completionTurn(h: Host, kind = "standalone") {
+  h.fire("turn_start");
+  h.request();
+  const message = toolRequest(["c"]);
+  message.content[0] = { type: "toolCall", id: "c", name: "update_goal", arguments: { status: "complete" } };
+  const update = await h.update(kind === "cancelled" ? AbortSignal.abort() : undefined);
+  assert.equal(update.isError, kind === "failed" || kind === "cancelled");
+  if (kind === "stale") {
+    h.state.transition("paused");
+    h.state.transition("active");
+  }
+  const tools: AgentMessage[] = [{
+    content: update.content, role: "toolResult", toolName: "update_goal", toolCallId: "c", isError: !!update.isError, timestamp: Date.now(),
+  }];
+  if (kind === "mixed") {
+    message.content.push({ type: "toolCall", id: "g", name: "get_goal", arguments: {} });
+    const get = await h.tools.get("get_goal")!.execute("g", {}, undefined, undefined, h.ctx);
+    tools.push({ content: get.content, role: "toolResult", toolName: "get_goal", toolCallId: "g", isError: !!get.isError, timestamp: Date.now() });
+  }
+  return h.end(message, { tools });
+}
+
+test("standalone update_goal at turn 15 leaves the evidence reply to Pi and completion to settlement", async t => {
+  const h = new Host(t);
+  writeFileSync(h.file("report"), "existing evidence");
+  await h.command("--wave-turns 15 --deliverable report task");
+  for (let i = 1; i < 15; i++) await h.turn(toolRequest([`call${i}`]), { tools: 1 });
+  const decision = await completionTurn(h);
+  assert.equal(waveDraft(decision), undefined);
+  assert.equal(decision?.continue, undefined);
+  assert.equal(snapshot(decision).goal?.turnsInWave, 15);
+  assert.equal(h.goal.verifiedCompleteGen, h.state.goalGeneration);
+  await h.turn(assistant("The existing report contains the requested evidence."));
+  assert.equal(h.goal.status, "active");
+  assert.deepEqual([h.goal.currentWave, h.goal.turnsInWave, h.goal.totalTurns], [1, 16, 16]);
+  assert.equal(snapshot(await h.settle()).goal?.status, "complete");
+});
+
+test("settlement rechecks evidence removed during the reporting turn", async t => {
+  const h = new Host(t);
+  await h.command("--wave-turns 1 --deliverable report task");
+  writeFileSync(h.file("report"), "evidence");
+  assert.equal(waveDraft(await completionTurn(h)), undefined);
+  rmSync(h.file("report"));
+  await h.turn();
+  assert.equal(waveDraft(await h.settle())?.type, "compaction");
+  assert.equal(h.goal.lastVerifyStatus, "fail");
+  assert.equal(h.goal.status, "active");
+});
+
+test("failed, cancelled, stale, mixed and over-limit update_goal turns still rotate", async t => {
+  for (const kind of ["failed", "cancelled", "stale", "mixed", "over-limit"]) {
+    const h = new Host(t);
+    await h.command(`--wave-turns 1 ${kind === "failed" ? "--deliverable missing" : ""} task`);
+    if (kind === "cancelled") assert.equal((await h.update()).isError, false);
+    if (kind === "over-limit") assert.equal(waveDraft(await completionTurn(h)), undefined);
+    const decision = await completionTurn(h, kind);
+    assert.equal(waveDraft(decision)?.type, "compaction", kind);
+    assert.equal(h.goal.currentWave, 2, kind);
+    if (kind === "failed") assert.equal(h.goal.lastVerifyStatus, "fail");
+  }
+});
+
+test("context, forced rotation and max waves take precedence over reporting at the turn cap", async t => {
+  for (const kind of ["context", "forced", "max waves"]) {
+    const h = new Host(t);
+    await h.command(`--wave-turns 1 --wave-context 75% ${kind === "max waves" ? "--waves 1" : ""} task`);
+    if (kind === "context") h.useTokens(75000);
+    if (kind === "forced") h.state.forceWaveNextTurn = true;
+    const decision = await completionTurn(h);
+    if (kind === "max waves") {
+      assert.equal(h.goal.budgetExceededReason, "max_waves");
+      assert.equal(h.aborted, 1);
+    } else assert.equal(waveDraft(decision)?.type, "compaction", kind);
+  }
 });
 
 async function checkAutoBoundary(h: Host, contextWindow: number, threshold: number) {

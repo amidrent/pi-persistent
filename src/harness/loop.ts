@@ -612,9 +612,16 @@ export class GoalLoop implements LoopHost {
       this.activeGoalThisTurnId === goal.id && event.outcome !== "aborted";
   }
 
-  private waveDue(goal: GoalState, ctx: Ctx): boolean {
+  private waveDue(goal: GoalState, ctx: Ctx, event?: TurnEndEvent): boolean {
     if (goal.wavesDisabled) return false;
-    if (goal.maxTurnsPerWave > 0 && goal.turnsInWave >= goal.maxTurnsPerWave) return true;
+    if (goal.maxTurnsPerWave > 0 && goal.turnsInWave >= goal.maxTurnsPerWave) {
+      // Let Pi's natural next turn report evidence once. Settlement still audits the goal.
+      const canReport = goal.turnsInWave === goal.maxTurnsPerWave && !this.state.forceWaveNextTurn &&
+        !(goal.maxWaves > 0 && goal.currentWave >= goal.maxWaves) &&
+        goal.verifiedCompleteGen === this.state.goalGeneration && event?.toolResults.length === 1 &&
+        event.toolResults[0].toolName === "update_goal" && event.toolResults[0].isError === false;
+      if (!canReport) return true;
+    }
     return contextWaveDue(goal, ctx, this.pi.getSettings?.());
   }
 
@@ -645,7 +652,7 @@ export class GoalLoop implements LoopHost {
     const at = { goal, event, ctx };
     const budget = hardLimit(goal);
     if (budget) return this.limit(at, budget);
-    if (event.outcome === "completed" && event.toolResults.length > 0 && this.waveDue(goal, ctx)) {
+    if (event.outcome === "completed" && event.toolResults.length > 0 && this.waveDue(goal, ctx, event)) {
       const rotated = await this.rotate(at);
       if (rotated || this.state.goal !== goal || goal.status !== "active") return rotated;
     }
