@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Format status bar, goal status and banners with compact tokens and human-readable durations.
+- Mount a Codex-style footer in interactive TUI sessions while persistent reasoning is active on a wire-eligible model, restoring Pi's built-in footer on deactivation, model switches, third-party replacement and reload. Preserve Pi 1.10 indicators, cache session scans and allow opting out with `"piPersistent": { "customFooter": false }` in `settings.json`.
+
 ## 1.2.1 — 2026-12-19
 
 - Trigger automatic context waves at the estimated 44 MiB provider payload limit, warn once per compaction window at 48 MiB, and recover from HTTP 413 / byte-size payload errors with one fresh wave before actionable review.

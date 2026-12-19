@@ -129,6 +129,18 @@ const mutants = [
     from: 'const paused = reason !== "new" && this.goal?.status === "active";',
     to: 'const paused = reason === "reload" && this.goal?.status === "active";',
   },
+  {
+    id: "M20", file: "src/state/pi-config.ts", test: "pi-config",
+    name: "custom footer opt-out disables only an explicit false setting",
+    from: "return !(isRecord(settings) && isRecord(settings.piPersistent) && settings.piPersistent.customFooter === false);",
+    to: "return !(isRecord(settings) && isRecord(settings.piPersistent) && settings.piPersistent.customFooter === false && Boolean(0));",
+  },
+  {
+    id: "M21", file: "src/harness/loop.ts", test: "loop",
+    name: "custom footer unmounts on wire-ineligible model switch",
+    from: "    } else if (!shouldMount && this.customFooterToken !== null) {",
+    to: "    } else if (!shouldMount && this.customFooterToken !== null && wireEligible) {",
+  },
 ];
 
 function copyRepository(dir) {

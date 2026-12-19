@@ -74,6 +74,20 @@ Run `pi --list-models astra` to compare the physical and virtual entries. Before
 
 Persistent reasoning by itself does not create an autonomous goal. The renewable deadline is separate from the hard `--wall` limit.
 
+### Footer
+
+While persistent mode is active on a wire-eligible model in the interactive TUI, Pi Persistent mounts a compact Codex-style footer: working directory, git branch and session name on the first line; usage, cache, cost, context and compaction indicators with `${displayModelId} • persistent` on the second; and a third line only for an active goal or non-empty extension statuses. Deactivating persistent mode, switching to a wire-ineligible model, or reloading restores Pi's built-in footer. RPC, print and JSON modes keep Pi's built-in footer and `Persistent` status text.
+
+To opt out while another custom footer extension is installed, add to `~/.pi/agent/settings.json` or a trusted project `.pi/settings.json`:
+
+```json
+{
+  "piPersistent": { "customFooter": false }
+}
+```
+
+Pi 1.10.0 exposes only `setFooter` without a getter or footer stack. A later-loaded third-party footer automatically replaces this one through disposal. If a custom footer extension loads before Pi Persistent, use the opt-out above to avoid the default last-writer-wins replacement. The setting is read live, so a reload or settings change applies without restarting.
+
 ### Wire behavior and evidence
 
 | Route | Behavior |
@@ -207,7 +221,7 @@ npm run check
 npm run test:mutants
 ```
 
-The load check intentionally searches for a nonexistent model. The mutation runner checks 19 mutations in a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. Tests use TAP on Node 22 and 24 and probe alternate executable directories when `/tmp` is mounted `noexec`.
+The load check intentionally searches for a nonexistent model. The mutation runner checks 21 mutations in a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. Tests use TAP on Node 22 and 24 and probe alternate executable directories when `/tmp` is mounted `noexec`.
 
 ### CI and publishing
 
