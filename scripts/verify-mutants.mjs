@@ -80,9 +80,14 @@ const mutants = [
   },
   {
     id: "M13", file: "src/harness/loop.ts", test: "loop", name: "transient HTTP and stream failures enter bounded idle backoff",
-    from: "if (!rateLimited(this.lastStatus, error))",
-    to: `if (!rateLimited(this.lastStatus, error) || [502, 503, 504].includes(this.lastStatus ?? 0) ||
-        /stream ended before a terminal response event/i.test(error))`,
+    from: `  private retryRateLimit(at: AtBoundary, goal: GoalState): BoundaryResult {
+    this.state.transition("usage_limited");`,
+    to: `  private retryRateLimit(at: AtBoundary, goal: GoalState): BoundaryResult {
+    if ([502, 503, 504].includes(this.lastStatus ?? 0) ||
+        /stream ended before a terminal response event/i.test(this.lastTurn?.message.errorMessage ?? "")) {
+      return this.block(at, "transient mutant block");
+    }
+    this.state.transition("usage_limited");`,
   },
   {
     id: "M14", file: "src/harness/loop.ts", test: "loop", name: "successful final update_goal at turn 15",
@@ -93,6 +98,36 @@ const mutants = [
     id: "M15", file: "src/harness/loop.ts", test: "loop", name: "pending block settles once without running checks",
     from: "const reason = this.consumePendingBlock(goal);",
     to: "const reason = Boolean(0) ? this.consumePendingBlock(goal) : undefined;",
+  },
+  {
+    id: "M16", file: "src/harness/loop.ts", test: "loop",
+    name: "auto context rotates at 44 MiB payload bytes even when token usage is unknown",
+    from: "lastPayloadBytes !== null && lastPayloadBytes >= AUTO_WAVE_BYTE_THRESHOLD) return true;",
+    to: "lastPayloadBytes !== null && lastPayloadBytes >= AUTO_WAVE_BYTE_THRESHOLD && Boolean(0)) return true;",
+  },
+  {
+    id: "M17", file: "src/verify/fingerprint.ts", test: "verify",
+    name: "git fingerprint handles 5 MiB binary diffs and partial staging with full OIDs",
+    from: 'const flags = ["--raw", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--no-renames", "-z", "--", "."];',
+    to: 'const flags = ["--no-ext-diff", "--no-textconv", "--binary", "--", "."];',
+  },
+  {
+    id: "M18", file: "src/model-layer/wire.ts", test: "wire",
+    name: "explicit null thinking levels never emit unsupported none or minimal efforts",
+    from: `  const map = route.model.thinkingLevelMap;
+  if (!map || !Object.hasOwn(map, level)) return level === "off" ? "none" : level;
+  const mapped = map[level];
+  if (typeof mapped === "string") return mapped;`,
+    to: `  const map = route.model.thinkingLevelMap;
+  if (!map || !Object.hasOwn(map, level) || map[level] == null) return level === "off" ? "none" : level;
+  const mapped = map[level];
+  if (typeof mapped === "string") return mapped;`,
+  },
+  {
+    id: "M19", file: "src/state/store.ts", test: "parse",
+    name: "restore pauses active goals on resume without charging offline wall time",
+    from: 'const paused = reason !== "new" && this.goal?.status === "active";',
+    to: 'const paused = reason === "reload" && this.goal?.status === "active";',
   },
 ];
 

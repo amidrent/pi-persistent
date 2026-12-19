@@ -31,6 +31,21 @@ test("inherited commands, status bar and resume overrides", () => {
   });
 });
 
+test("unquoted goal subcommands reject case variants while quoted or dashed objectives remain valid", () => {
+  for (const command of ["Status", "PAUSE", "CLEAR", "WAVE", "STATUSBAR on", "RESUME --wall 2h"]) {
+    const parsed = parseGoal(command);
+    assert.equal(parsed.kind, "error", command);
+    assert.match(parsed.error, /Goal subcommands are lowercase/);
+  }
+  for (const command of ['"Status"', "-- Status"]) {
+    assert.equal(parseGoal(command).kind, "create", command);
+  }
+  assert.equal(parseGoal("status").kind, "status");
+  assert.equal(parseGoal("Status task").kind, "error");
+  assert.equal(request('"Status"').objective, "Status");
+  assert.equal(request("-- Status").objective, "Status");
+});
+
 test("wave triggers support automatic context and a conflicting turn-count alias on create and resume", () => {
   for (const flag of ["wave-turns", "max-turns"]) {
     for (const turns of [0, 8, 15, Number.MAX_SAFE_INTEGER]) {
@@ -245,28 +260,51 @@ test("wall deadlines include active milliseconds across pauses and never extend 
   assert.equal(hardLimit(goal, 12_000), "tokens");
 });
 
-test("restore advances generation and reload pauses without charging paused time", () => {
-  const state = new SessionState();
-  const original = state.create(request("work"), 1000);
-  const saved = state.draft();
-  const branch = { getBranch: () => [saved] };
-  for (const reason of ["startup", "fork", "resume", "tree"] as const) {
+test("restore pauses active goals on resume without charging offline wall time", () => {
+  for (const reason of ["startup", "resume", "fork", "tree"] as const) {
+    const state = new SessionState();
+    const original = state.create(request("--wall 2h work"), 1000);
+    original.updatedAt = 61_000;
+    const saved = state.draft();
+    const branch = { getBranch: () => [saved] };
     const before = state.goalGeneration;
-    state.restore(branch, reason, 3000);
+    const restored = state.restore(branch, reason, 14_461_000);
+    assert.equal(restored.paused, true, reason);
     assert.equal(state.goal?.id, original.id);
-    assert.equal(state.goal?.status, "active");
+    assert.equal(state.goal?.status, "paused");
     assert.ok(state.goalGeneration > before);
+    assert.equal(activeWallSec(state.goal!, 14_461_000), 60, reason);
+    assert.equal(state.goal?.wallPausedAccumMs, 60_000);
+    assert.equal(state.goal?.updatedAt, 14_461_000);
+    assert.equal(state.goal?.wallStartedAt, 14_461_000);
+    const resumeGeneration = state.goalGeneration;
+    assert.equal(state.resume({}, 14_462_000), undefined);
+    assert.equal(state.goal?.status, "active");
+    assert.ok(state.goalGeneration > resumeGeneration);
+    assert.equal(activeWallSec(state.goal!, 14_462_000), 60);
   }
-  assert.equal(state.restore(branch, "reload", 4000).paused, true);
-  assert.equal(state.goal?.status, "paused");
-  assert.equal(activeWallSec(state.goal!, 10_000), 3);
-  assert.equal(state.resume({}, 11_000), undefined);
-  assert.equal(activeWallSec(state.goal!, 12_000), 4);
-  state.restore(branch, "new");
-  assert.equal(state.goal, null);
-  state.restore({ getBranch: () => [] }, "tree");
-  assert.equal(state.goal, null);
+  const reload = new SessionState();
+  const live = reload.create(request("work"), 1000);
+  assert.equal(reload.restore({ getBranch: () => [reload.draft()] }, "reload", 4000).paused, true);
+  assert.equal(reload.goal?.id, live.id);
+  assert.equal(reload.goal?.status, "paused");
+  assert.equal(activeWallSec(reload.goal!, 10_000), 3);
+  assert.equal(reload.resume({}, 11_000), undefined);
+  assert.equal(activeWallSec(reload.goal!, 12_000), 4);
+  const skew = new SessionState();
+  const backwards = skew.create(request("work"), 1000);
+  assert.equal(skew.restore({ getBranch: () => [skew.draft()] }, "resume", 500).paused, true);
+  assert.equal(skew.goal?.id, backwards.id);
+  assert.equal(activeWallSec(skew.goal!, 400), 0);
+  assert.ok(skew.goal!.wallPausedAccumMs >= 0);
+  const fresh = new SessionState();
+  fresh.create(request("work"), 1000);
+  fresh.restore({ getBranch: () => [] }, "new");
+  assert.equal(fresh.goal, null);
+  fresh.restore({ getBranch: () => [] }, "tree");
+  assert.equal(fresh.goal, null);
 });
+
 
 test("resume protects each exhausted dimension and defaults allow overnight work", () => {
   const state = new SessionState();

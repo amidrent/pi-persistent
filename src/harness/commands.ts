@@ -141,13 +141,20 @@ async function create(loop: LoopHost, request: GoalRequest, ctx: ExtensionContex
   const { goal, goalGeneration: generation } = loop.state;
   const controller = new AbortController();
   const { signal } = controller;
-  loop.pendingCreate = { generation, controller };
+  const pending = { generation, controller, superseded: false };
+  loop.pendingCreate = pending;
+  const changed = () => pending.superseded || (!signal.aborted && loop.state.goalGeneration !== generation);
+  const supersededNotice = () =>
+    ctx.ui.notify("The active goal changed while preparing the new goal. Re-run /goal.", "warning");
   try {
     if (needsConsent(goal, request)) {
-      if (!await canReplace(goal, request, ctx, signal) || signal.aborted) return;
+      const confirmed = await canReplace(goal, request, ctx, signal);
+      if (changed()) return supersededNotice();
+      if (!confirmed || signal.aborted) return;
     }
     const baseline: InitialBaseline | undefined = mechanical(request.config)
       ? await captureBaseline(request.config, ctx.cwd, signal) : { state: "legacy", fp: null };
+    if (changed()) return supersededNotice();
     if (!baseline || signal.aborted || loop.state.goalGeneration !== generation) return;
     loop.pendingCreate = undefined;
     commitGoal(loop, request, ctx, baseline);
@@ -270,6 +277,7 @@ export function registerCommands(loop: LoopHost): void {
   });
   pi.on("model_select", (event, ctx) => {
     loop.warnOverrideMismatch(ctx, event.model);
+    loop.refreshStatusBar(ctx, event.model);
     if (!isOwnedVirtual(event.model)) return;
     loop.state.setPersistent("manual");
     loop.persist(ctx);

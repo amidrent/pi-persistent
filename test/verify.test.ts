@@ -135,6 +135,103 @@ test("git fingerprint covers unborn HEAD, staged, unstaged, renamed, deleted, un
   assert.equal(seen.size, 7);
 });
 
+test("git fingerprint handles 5 MiB binary diffs and partial staging with full OIDs", async t => {
+  const { cwd, git, file } = workspace(t);
+  git("init", "--quiet");
+  git("config", "core.abbrev", "4");
+  const commit = (...args: string[]) =>
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args);
+  const blob = (seed: number) => {
+    const bytes = Buffer.alloc(5 * 1024 * 1024);
+    let state = ((seed + 1) * 0x9e3779b9) >>> 0;
+    for (let i = 0; i < bytes.length; i++) {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      bytes[i] = state & 0xff;
+    }
+    return bytes;
+  };
+  const fp = async () => {
+    const current = await computeWorkspaceFingerprint(cwd);
+    assert.equal(current.complete, true, current.reason);
+    return current.fp;
+  };
+  writeFileSync(file("blob.bin"), blob(0));
+  git("add", "blob.bin");
+  commit("commit", "--quiet", "-m", "base");
+  const baseCommit = git("rev-parse", "HEAD").toString().trim();
+  const initialFp = await fp();
+  const seen = new Set<string>([initialFp]);
+  writeFileSync(file("blob.bin"), blob(1));
+  seen.add(await fp());
+  git("add", "blob.bin");
+  seen.add(await fp());
+  writeFileSync(file("blob.bin"), blob(2));
+  seen.add(await fp());
+  git("add", "blob.bin");
+  seen.add(await fp());
+  commit("commit", "--quiet", "-m", "updated");
+  seen.add(await fp());
+  writeFileSync(file("blob.bin"), blob(3));
+  seen.add(await fp());
+  assert.equal(seen.size, 7);
+
+  writeFileSync(file("blob.bin"), blob(4));
+  git("add", "blob.bin");
+  const firstStaged = await fp();
+  writeFileSync(file("blob.bin"), blob(5));
+  const unstagedOverride = await fp();
+  writeFileSync(file("blob.bin"), blob(6));
+  git("add", "blob.bin");
+  writeFileSync(file("blob.bin"), blob(5));
+  const secondStaged = await fp();
+  assert.equal(new Set([firstStaged, unstagedOverride, secondStaged]).size, 3);
+  const raw = git("diff", "--cached", "--raw", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--no-renames", "-z");
+  assert.match(raw.toString("utf8"), /^:\d{6} \d{6} [0-9a-f]{40} [0-9a-f]{40} M/);
+
+  writeFileSync(file("blob.bin"), blob(0));
+  git("reset", "--hard", baseCommit);
+  assert.equal(await fp(), initialFp);
+
+  writeFileSync(file("oversized"), "");
+  truncateSync(file("oversized"), 10 * 1024 * 1024 + 1);
+  const oversized = await computeWorkspaceFingerprint(cwd);
+  assert.equal(oversized.complete, false);
+  assert.match(oversized.reason!, /10 MiB/);
+  rmSync(file("oversized"));
+  mkdirSync(file("many"));
+  for (let i = 0; i <= 20_000; i++) writeFileSync(file(`many/f${i}`), "");
+  const many = await computeWorkspaceFingerprint(cwd);
+  assert.equal(many.complete, false);
+  assert.match(many.reason!, /20000/);
+});
+
+test("git fingerprint passes metadata-only diff flags to git", async t => {
+  const { cwd, git, file } = workspace(t);
+  git("init", "--quiet");
+  writeFileSync(file("tracked.txt"), "base");
+  git("add", "tracked.txt");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "base");
+  writeFileSync(file("tracked.txt"), "staged");
+  git("add", "tracked.txt");
+  writeFileSync(file("tracked.txt"), "working");
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const log = path.join(path.dirname(cwd), "git-args.log");
+  createExecutableShim(t, "git", `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(log)}\nexec ${JSON.stringify(realGit)} "$@"\n`);
+  const result = await computeWorkspaceFingerprint(cwd);
+  assert.equal(result.complete, true, result.reason);
+  const diffLines = readFileSync(log, "utf8").trim().split("\n").filter(line => /(?:^|\s)diff(?:\s|$)/.test(line));
+  assert.ok(diffLines.length >= 2, diffLines.join("\n"));
+  for (const line of diffLines) {
+    const args = line.trim().split(/\s+/);
+    for (const flag of ["--raw", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--no-renames", "-z"]) {
+      assert.ok(args.includes(flag), `${flag} missing in ${line}`);
+    }
+    assert.equal(args.includes("--binary"), false, line);
+  }
+});
+
 test("non-git fingerprint covers file bytes, directory structure and symlink text", async t => {
   const { cwd, file, write } = workspace(t);
   write("result", "first");

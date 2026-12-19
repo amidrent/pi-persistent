@@ -14,7 +14,7 @@ import { resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveEffec
 import { activeWallSec, effectiveVerifyDeadlineMs, hardLimit, remainingWallMs, restoreContractAnchor, SessionState } from "../state/store.ts";
 import { anchorDigest } from "../model-layer/controls.ts";
 import { syncVirtualModelsFromRegistry } from "../model-layer/virtual-models.ts";
-import { isUnsupportedDisabledEffort400, WireAdapter, type RequestMeta } from "../model-layer/wire.ts";
+import { isUnsupportedDisabledEffort400, resolveRoute, WireAdapter, type RequestMeta } from "../model-layer/wire.ts";
 import { maskToolResult } from "../masking/mask.ts";
 import { VerificationInterrupted } from "../verify/deliverables.ts";
 import { computeWorkspaceFingerprint, type Fingerprint } from "../verify/fingerprint.ts";
@@ -53,7 +53,78 @@ export function tokenDeltaFromUsage(usage?: Partial<Usage>): number {
   return Math.max(0, Math.round(sum));
 }
 
-function contextWaveDue(goal: GoalState, ctx: Ctx, settings: unknown): boolean {
+const AUTO_WAVE_BYTE_THRESHOLD = 44 * 1024 * 1024;
+const BYTE_REPLY_HEADROOM_CEILING = 48 * 1024 * 1024;
+const LAYER1_WARN_BYTE_THRESHOLD = 48 * 1024 * 1024;
+
+type EstimateTask =
+  | { kind: "value"; value: unknown }
+  | { kind: "exit"; object: object; start: number };
+
+export function estimatePayloadBytes(payload: unknown): number {
+  let total = 0;
+  const inStack = new WeakSet<object>();
+  const memo = new WeakMap<object, number>();
+  const stack: EstimateTask[] = [{ kind: "value", value: payload }];
+  while (stack.length) {
+    const task = stack.pop()!;
+    if (task.kind === "exit") {
+      memo.set(task.object, total - task.start);
+      inStack.delete(task.object);
+      continue;
+    }
+    const value = task.value;
+    if (value === null) {
+      total += 4;
+      continue;
+    }
+    if (typeof value === "string") {
+      total += Buffer.byteLength(value, "utf8") + 2;
+      continue;
+    }
+    if (typeof value === "number" || typeof value === "boolean") {
+      total += String(value).length;
+      continue;
+    }
+    if (typeof value !== "object") continue;
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+      total += value.byteLength;
+      continue;
+    }
+    if (inStack.has(value)) continue;
+    const cached = memo.get(value);
+    if (cached !== undefined) {
+      total += cached;
+      continue;
+    }
+    inStack.add(value);
+    const start = total;
+    if (Array.isArray(value)) {
+      total += 2 + Math.max(0, value.length - 1);
+      stack.push({ kind: "exit", object: value, start });
+      for (let i = value.length - 1; i >= 0; i--) {
+        const element = value[i];
+        stack.push({ kind: "value", value: element === undefined ? null : element });
+      }
+      continue;
+    }
+    const entries: [string, unknown][] = [];
+    for (const key of Object.keys(value)) {
+      const child = (value as Record<string, unknown>)[key];
+      if (child === undefined) continue;
+      entries.push([key, child]);
+    }
+    total += 2 + Math.max(0, entries.length - 1);
+    for (const [key] of entries) total += Buffer.byteLength(key, "utf8") + 3;
+    stack.push({ kind: "exit", object: value, start });
+    for (let i = entries.length - 1; i >= 0; i--) stack.push({ kind: "value", value: entries[i][1] });
+  }
+  return total;
+}
+
+function contextWaveDue(goal: GoalState, ctx: Ctx, settings: unknown, lastPayloadBytes: number | null): boolean {
+  if (!goal.wavesDisabled && goal.waveContextPct === "auto" &&
+      lastPayloadBytes !== null && lastPayloadBytes >= AUTO_WAVE_BYTE_THRESHOLD) return true;
   const usage = ctx.getContextUsage();
   if (!usage || usage.tokens == null || !(usage.contextWindow > 0)) return false;
   if (goal.waveContextPct === "auto") {
@@ -72,7 +143,8 @@ function waveBudgetExhausted(goal: GoalState): boolean {
   return goal.maxWaves > 0 && goal.currentWave >= goal.maxWaves;
 }
 
-function hasSafeReplyHeadroom(ctx: Ctx, settings: unknown): boolean {
+function hasSafeReplyHeadroom(ctx: Ctx, settings: unknown, lastPayloadBytes: number | null): boolean {
+  if (lastPayloadBytes !== null && lastPayloadBytes >= BYTE_REPLY_HEADROOM_CEILING) return false;
   const usage = ctx.getContextUsage();
   if (!usage || !(usage.contextWindow > 0)) return true;
   const compaction = resolveCompactionSettings(settings, ctx.model);
@@ -222,20 +294,48 @@ const permanentErrors = [
   /\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?)\s*[:=(]?\s*(?:400|401|403|404)\b|\(\s*(?:400|401|403|404)\s*\)/i,
   /\b(?:invalid_request_error|authentication_error|permission_error|not_found_error)\b/i,
 ];
+const permanentStatuses = [400, 401, 403, 404];
+const retryableStatuses = [408, 500, 502, 503, 504, 520, 522, 524, 525, 529];
 const transientErrors = [
-  /^(?:http(?:\/\d(?:\.\d)?)?\s+)?(?:502|503|504)\b/i,
-  /\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?)\s*[:=(]?\s*(?:502|503|504)\b|\(\s*(?:502|503|504)\s*\)/i,
+  /^(?:http(?:\/\d(?:\.\d)?)?\s+)?(?:408|500|502|503|504|520|522|524|525|529)\b/i,
+  /\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?)\s*[:=(]?\s*(?:408|500|502|503|504|520|522|524|525|529)\b|\(\s*(?:408|500|502|503|504|520|522|524|525|529)\s*\)/i,
   /\b(?:502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b/i,
   /stream ended before a terminal response event/i,
   /(?:temporarily|service)[ _-]unavailable|subscription_sharing_user_unavailable/i,
   /\bUNAVAILABLE\b/,
 ];
+const transportErrors = [
+  /(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN)(?![a-z0-9_])/i,
+  /fetch failed|socket hang up|socket connection was closed|connection reset by peer|connection[ _-](?:error|refused|lost|closed)|other side closed/i,
+  /websocket[ _-](?:closed|error|connection[ _-]limit[ _-]reached)/i,
+  /stream disconnected before completion|stream ended before message_stop|ended the response before it was complete|upstream_stream_read_error|upstream[ _-]request[ _-]failed/i,
+  /(?:server|internal)[ _-]error|request timed out|\btimed out\b/i,
+];
+const hardQuotaErrors = [
+  /\b(?:GoUsageLimitError|FreeUsageLimitError|insufficient_quota)\b/i,
+  /Monthly usage limit reached|Monthly Google AI Ultra allowance reached/i,
+  /reached (?:your monthly|today's) .*?(?:allowance|limit)/i,
+  /is not available on the .* plan|out of budget/i,
+];
+
+function isPayloadTooLarge(status: number | null, text: string): boolean {
+  return status === 413 ||
+    /^(?:[\w -]+ API error \(413\):|413(?:\s|:|$))/i.test(text) ||
+    /(?<![a-z0-9_])request_too_large(?![a-z0-9_])/i.test(text) ||
+    /decoded body exceeds \d+ bytes/i.test(text) ||
+    /request bodies must be at most/i.test(text);
+}
+
+function isHardQuotaExhaustion(text: string): boolean {
+  return hardQuotaErrors.some(pattern => pattern.test(text));
+}
 
 function rateLimited(status: number | null, text: string): boolean {
-  if (status !== null && [429, 502, 503, 504].includes(status)) return true;
-  if (status !== null && [400, 401, 403, 404].includes(status)) return false;
+  if (status !== null && (status === 429 || retryableStatuses.includes(status))) return true;
+  if (status !== null && permanentStatuses.includes(status)) return false;
   if (permanentErrors.some(pattern => pattern.test(text))) return false;
-  return /\b429\b|(?:usage|rate)[ _-]limit|overloaded/i.test(text) || transientErrors.some(pattern => pattern.test(text));
+  return /\b429\b|(?:usage|rate)[ _-]limit|overloaded/i.test(text) ||
+    transientErrors.some(pattern => pattern.test(text)) || transportErrors.some(pattern => pattern.test(text));
 }
 
 function countFailure(goal: GoalState, hash: string): void {
@@ -246,6 +346,7 @@ function countFailure(goal: GoalState, hash: string): void {
 function hasProvenWorkspaceChange(goal: GoalState, result: VerificationResult): boolean {
   if (goal.initialWorkspaceFpState === "legacy") return true;
   if (goal.initialWorkspaceFpState === "incomplete") return false;
+  if (goal.initialWorkspaceFpVersion !== 2) return false;
   const { preFp, postFp } = result;
   return preFp.complete && postFp.complete &&
     (preFp.fp !== goal.initialWorkspaceFp || postFp.fp !== goal.initialWorkspaceFp);
@@ -297,6 +398,10 @@ export class GoalLoop implements LoopHost {
   private rpc = false;
   private rpcClosing = false;
   private warnedOverrideSignature: string | null = null;
+  private pendingTreePause: { goalId: string; generation: number; leafId: string | null } | null = null;
+  private lastPayloadBytes: number | null = null;
+  private warnedPayloadWindowKey: string | null = null;
+  private payloadRecoveryPending: (GoalStart & { wave: number }) | null = null;
 
   constructor(readonly pi: ExtensionAPI) {}
 
@@ -351,6 +456,7 @@ export class GoalLoop implements LoopHost {
     this.deferredWave = null;
     this.hadToolWorkInRun = false;
     this.idleProseStreak = 0;
+    this.payloadRecoveryPending = null;
   }
 
   private syncGeneration(): void {
@@ -440,18 +546,28 @@ export class GoalLoop implements LoopHost {
     return goal?.status === "active" && !this.isDeferredGoal(goal) && this.runOwner !== "unrelated";
   }
 
+  refreshStatusBar(ctx: Ctx, model: Model<Api> | undefined = ctx.model): void {
+    const routeCtx = { model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" as const };
+    const wireEligible = resolveRoute(routeCtx, this.wire.allOpenAI) !== undefined;
+    updateStatusBar(ctx, this.state.data, wireEligible);
+  }
+
   private sync(ctx: Ctx): void {
     this.syncGeneration();
     const goal = this.state.goal;
-    if (this.pendingCreate && this.pendingCreate.generation !== this.state.goalGeneration) this.cancelPendingCreate();
+    if (this.pendingCreate && this.pendingCreate.generation !== this.state.goalGeneration) {
+      this.pendingCreate.superseded = true;
+      this.cancelPendingCreate();
+    }
     if (goal?.id !== this.postCompactContractAnchor?.goalId || goal?.status === "complete") {
       this.postCompactContractAnchor = undefined;
     }
     syncGoalTools(this.pi, this.goalActiveForCurrentRun(goal));
-    updateStatusBar(ctx, this.state.data);
+    this.refreshStatusBar(ctx);
   }
 
   persist(ctx: Ctx, sync?: "on-dispatch"): void {
+    this.pendingTreePause = null;
     this.pi.appendEntry(STATE_TYPE, this.state.snapshot());
     // Dispatch decides whether tools belong to this run before changing Pi's loadout.
     if (sync !== "on-dispatch") this.sync(ctx);
@@ -598,6 +714,9 @@ export class GoalLoop implements LoopHost {
     this.inFlightBoundaryDraftGen = null;
     this.cancelledPendingStarts.clear();
     this.postCompactContractAnchor = undefined;
+    this.pendingTreePause = null;
+    this.lastPayloadBytes = null;
+    this.warnedPayloadWindowKey = null;
   }
 
   private restore(ctx: Ctx, reason: SessionStartEvent["reason"] | "tree"): void {
@@ -621,8 +740,18 @@ export class GoalLoop implements LoopHost {
     }
     this.warnOverrideMismatch(ctx);
     if (paused) {
-      this.persist(ctx);
-      ctx.ui.notify("Goal paused after reload. Use /goal resume to continue, or /goal clear to remove it.", "info");
+      if (reason === "tree") {
+        this.sync(ctx);
+        this.pendingTreePause = {
+          goalId: this.state.goal!.id, generation: this.state.goalGeneration,
+          leafId: ctx.sessionManager.getLeafId?.() ?? null,
+        };
+      } else {
+        this.persist(ctx);
+      }
+      ctx.ui.notify(reason === "reload"
+        ? "Goal paused after reload. Use /goal resume to continue, or /goal clear to remove it."
+        : "Goal paused after restore. Use /goal resume to continue, or /goal clear to remove it.", "info");
     } else {
       this.sync(ctx);
     }
@@ -689,6 +818,8 @@ export class GoalLoop implements LoopHost {
 
   private compact(ctx: Ctx, fromExtension: boolean): void {
     this.wire.reset();
+    this.lastPayloadBytes = null;
+    this.warnedPayloadWindowKey = null;
     const prepared = this.preparedCompaction;
     this.preparedCompaction = this.postCompactContractAnchor = undefined;
     const anchor = fromExtension ? undefined : this.freezeAnchor(ctx, prepared);
@@ -778,6 +909,7 @@ export class GoalLoop implements LoopHost {
     this.pendingBlockSetThisTurn = false;
     this.syncGeneration();
     this.reconcileBoundary();
+    this.lastPayloadBytes = null;
     const goal = this.state.goal;
     if (this.internalAbort === null && this.goalActiveForCurrentRun(goal)) this.claimActiveRun(goal.id);
     else this.activeGoalThisTurnId = null;
@@ -832,7 +964,7 @@ export class GoalLoop implements LoopHost {
   private waveDue(goal: GoalState, ctx: Ctx): boolean {
     if (this.state.forceWaveNextTurn || this.hasDeferredWave(goal)) return true;
     if (goal.wavesDisabled) return false;
-    return turnsWaveDue(goal) || contextWaveDue(goal, ctx, this.pi.getSettings?.());
+    return turnsWaveDue(goal) || contextWaveDue(goal, ctx, this.pi.getSettings?.(), this.lastPayloadBytes);
   }
 
   private hasPendingReply(goal: GoalState): boolean {
@@ -843,7 +975,7 @@ export class GoalLoop implements LoopHost {
     if (this.state.forceWaveNextTurn || this.hasDeferredWave(goal)) return false;
     if (!this.hasPendingReply(goal)) return false;
     if (turnsWaveDue(goal) && goal.turnsInWave !== goal.maxTurnsPerWave) return false;
-    return endsWithGoalUpdate(event) && hasSafeReplyHeadroom(ctx, this.pi.getSettings?.());
+    return endsWithGoalUpdate(event) && hasSafeReplyHeadroom(ctx, this.pi.getSettings?.(), this.lastPayloadBytes);
   }
 
   private shouldRotateAtTurnEnd(goal: GoalState, ctx: Ctx, event: TurnEndEvent): boolean {
@@ -887,6 +1019,10 @@ export class GoalLoop implements LoopHost {
     this.lastTurn = { id: event.messageEntryId, message: event.message, requestSeq: this.wire.lastRequestMeta?.requestSeq };
     const goal = this.state.goal;
     if (!this.chargeable(goal, event)) return undefined;
+    if (event.outcome === "completed" && this.payloadRecoveryPending !== null &&
+        this.matchesGoal(goal, this.payloadRecoveryPending)) {
+      this.payloadRecoveryPending = null;
+    }
     this.trackToolWork(event, ctx);
     goal.tokensUsed += tokenDeltaFromUsage(event.message.usage);
     goal.timeUsedSeconds = activeWallSec(goal);
@@ -902,11 +1038,12 @@ export class GoalLoop implements LoopHost {
       const rotated = await this.rotate(at);
       if (rotated || this.state.goal !== goal || goal.status !== "active") return rotated;
     }
-    updateStatusBar(ctx, this.state.data);
+    this.refreshStatusBar(ctx);
     return { entries: [...event.entries, this.boundaryDraft()] };
   }
 
   private async rotate(at: AtBoundary): Promise<Decision> {
+    this.lastPayloadBytes = null;
     this.clearPendingBlock();
     this.hadToolWorkInRun = false;
     const { goal, event, ctx } = at;
@@ -966,14 +1103,7 @@ export class GoalLoop implements LoopHost {
     return this.finish(at, "blocked");
   }
 
-  private problem(at: AtBoundary, turn?: Turn): BoundaryResult {
-    const { event, goal } = at;
-    if (event.outcome === "aborted") {
-      this.state.transition("paused");
-      return this.finish(at);
-    }
-    const error = turn?.message.errorMessage || this.lastTurn?.message.errorMessage || "Unknown provider failure";
-    if (!rateLimited(this.lastStatus, error)) return this.block(at, `Provider error: ${error.slice(0, 1024)}`);
+  private retryRateLimit(at: AtBoundary, goal: GoalState): BoundaryResult {
     this.state.transition("usage_limited");
     if (goal.quotaWaits >= goal.maxQuotaWaits) return this.finish(at, "usage_limited");
     // Reserve the busy session's idle promise now, without awaiting it. During
@@ -983,6 +1113,52 @@ export class GoalLoop implements LoopHost {
     goal.quotaWaits++;
     goal.nextRetryAt = Date.now() + goal.quotaBackoffSec * Math.min(4, goal.quotaWaits) * 1000;
     return this.finish(at);
+  }
+
+  private async problem(at: AtBoundary, turn?: Turn): Promise<Decision> {
+    const { event, goal } = at;
+    if (event.outcome === "aborted") {
+      this.state.transition("paused");
+      return this.finish(at);
+    }
+    const error = this.lastTurn?.message.errorMessage || turn?.message.errorMessage || "Unknown provider failure";
+    if (isPayloadTooLarge(this.lastStatus, error)) {
+      const alreadyRecovered = this.payloadRecoveryPending !== null &&
+        this.matchesGoal(goal, this.payloadRecoveryPending) && goal.currentWave === this.payloadRecoveryPending.wave;
+      const canRotate = !goal.wavesDisabled && !alreadyRecovered &&
+        !event.entries.some(entry => entry.type === "compaction");
+      if (!canRotate) {
+        return this.block(at, "Provider request exceeded byte-size limit (payload too large). Native compaction may " +
+          "retain recent images; run /goal resume then /goal wave (or /compact, then /goal resume).");
+      }
+      const startGen = this.state.goalGeneration;
+      const rotated = await this.rotate(at);
+      if (!rotated) return undefined;
+      if (rotated.continue === true && this.state.goalGeneration === startGen &&
+          this.state.goal === goal && goal.status === "active") {
+        this.payloadRecoveryPending = {
+          goalId: goal.id, generation: this.state.goalGeneration, wave: goal.currentWave,
+        };
+      }
+      return rotated;
+    }
+    if (this.lastStatus !== null && permanentStatuses.includes(this.lastStatus)) {
+      return this.block(at, `Provider error: ${error.slice(0, 1024)}`);
+    }
+    if (this.lastStatus !== null && retryableStatuses.includes(this.lastStatus)) {
+      return this.retryRateLimit(at, goal);
+    }
+    if (permanentErrors.some(pattern => pattern.test(error))) {
+      return this.block(at, `Provider error: ${error.slice(0, 1024)}`);
+    }
+    if (isHardQuotaExhaustion(error)) {
+      goal.blocker = error.slice(0, 1024);
+      goal.nextRetryAt = null;
+      this.state.transition("usage_limited");
+      return this.finish(at, "usage_limited");
+    }
+    if (rateLimited(this.lastStatus, error)) return this.retryRateLimit(at, goal);
+    return this.block(at, `Provider error: ${error.slice(0, 1024)}`);
   }
 
   private countProse(goal: GoalState, { fp, complete }: Fingerprint, turn: AuditTurn): void {
@@ -1258,7 +1434,16 @@ export class GoalLoop implements LoopHost {
     pi.on("session_tree", (_event, ctx) => this.restore(ctx, "tree"));
     pi.on("session_before_switch", () => this.cancelSessionWork());
     pi.on("session_before_fork", () => this.cancelSessionWork());
-    pi.on("session_shutdown", () => {
+    pi.on("session_shutdown", (event, ctx) => {
+      const pending = this.pendingTreePause;
+      const goal = this.state.goal;
+      if (event?.reason === "reload" && pending && goal?.status === "paused" &&
+          goal.id === pending.goalId && this.state.goalGeneration === pending.generation &&
+          (pending.leafId === null || ctx.sessionManager.getBranch().some(entry => entry?.id === pending.leafId))) {
+        if (!this.tryAppend(STATE_TYPE, this.state.snapshot())) {
+          ctx.ui.notify("Could not save paused goal state before reload; active wall time may drift on next load.", "warning");
+        }
+      }
       this.warnedOverrideSignature = null;
       this.resetSession();
       this.unsubscribe?.();
@@ -1279,7 +1464,19 @@ export class GoalLoop implements LoopHost {
     this.activeTriggerKey = null;
     const { persistent, goal } = this.state;
     const inactive = persistent.origin === "goal" && (this.isDeferredGoal(goal) || this.isolatedWireGoalId === goal?.id);
-    return this.wire.prepare(payload, ctx, inactive ? { ...persistent, enabled: false, origin: null } : persistent);
+    const modified = this.wire.prepare(payload, ctx, inactive ? { ...persistent, enabled: false, origin: null } : persistent);
+    const estimatedBytes = estimatePayloadBytes(modified ?? payload);
+    this.lastPayloadBytes = estimatedBytes;
+    if (persistent.enabled && !this.goalActiveForCurrentRun(this.state.goal) &&
+        estimatedBytes >= LAYER1_WARN_BYTE_THRESHOLD) {
+      const windowKey = `${ctx.sessionManager.getSessionId()}:${latestCompaction(ctx)?.id ?? "root"}`;
+      if (this.warnedPayloadWindowKey !== windowKey) {
+        this.warnedPayloadWindowKey = windowKey;
+        ctx.ui.notify(`Request payload is ~${Math.round(estimatedBytes / (1024 * 1024))} MiB (approaching provider ` +
+          "48–64 MiB limit, often from retained images). Run /compact before hitting HTTP 413.", "warning");
+      }
+    }
+    return modified;
   }
 
   register(): void {

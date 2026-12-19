@@ -14,11 +14,11 @@ import type {
 import { Type } from "typebox";
 import { createExecutableShim } from "./exec-shim.ts";
 import { registerCommands } from "../src/harness/commands.ts";
-import { GoalLoop, tokenDeltaFromUsage } from "../src/harness/loop.ts";
+import { estimatePayloadBytes, GoalLoop, tokenDeltaFromUsage } from "../src/harness/loop.ts";
 import { registerTools } from "../src/harness/tools.ts";
 import { anchorDigest } from "../src/model-layer/controls.ts";
 import { registerVirtualModels } from "../src/model-layer/virtual-models.ts";
-import { isValidContractAnchor, restoreFromBranch } from "../src/state/store.ts";
+import { activeWallSec, isValidContractAnchor, restoreFromBranch } from "../src/state/store.ts";
 import { computeWorkspaceFingerprint } from "../src/verify/fingerprint.ts";
 import { CONTRACT_ANCHOR_TYPE, EVENT_TYPE, isRecord, STATE_TYPE, WAVE_SOURCE, type PersistedSnapshot } from "../src/types.ts";
 
@@ -50,7 +50,7 @@ type Tool = {
   execute(id: string, params: unknown, signal: AbortSignal | undefined, update: undefined, ctx: ExtensionContext):
     Promise<AgentToolResult<unknown>>;
 };
-type TurnOptions = { tools?: number | AgentMessage[]; entries?: SessionBoundaryDraft[]; status?: number; noRequest?: boolean };
+type TurnOptions = { tools?: number | AgentMessage[]; entries?: SessionBoundaryDraft[]; status?: number; noRequest?: boolean; payload?: unknown };
 type Message = { customType: string; content: string; details: { kind: string; goalId: string; generation: number } };
 
 class Host {
@@ -161,14 +161,14 @@ class Host {
     this.fire("before_agent_start", message ? { messageType: "custom", message } : { messageType: "user", prompt: "user" });
     this.fire("agent_start");
   }
-  request() {
-    return this.fire("before_provider_request", {
-      payload: { model: model.id, input: [{ role: "user", content: "test" }], reasoning: { effort: "medium" } },
-    });
+  request(payload: unknown = {
+    model: model.id, input: [{ role: "user", content: "test" }], reasoning: { effort: "medium" },
+  }) {
+    return this.fire("before_provider_request", { payload });
   }
   turn(message = assistant(), options: TurnOptions = {}) {
     this.fire("turn_start");
-    if (!options.noRequest) this.request();
+    if (!options.noRequest) this.request(options.payload);
     if (options.status) this.fire("after_provider_response", { status: options.status });
     return this.end(message, options);
   }
@@ -455,6 +455,9 @@ test("restored goals own user prompts, and create_goal claims an in-flight user 
     if (source === "tree") {
       await h.command("work");
       h.fire("session_tree");
+      assert.equal(h.goal.status, "paused");
+      assert.match(h.notices.at(-1)!, /Goal paused after restore/);
+      await h.command("resume");
     }
     h.idle = false;
     h.begin();
@@ -556,11 +559,12 @@ interface UpdateOptions {
   before?: "read" | "bash";
   after?: "bash";
   outcome?: "failed" | "cancelled" | "stale";
+  payload?: unknown;
 }
 
 async function updateTurn(h: Host, options: UpdateOptions = {}) {
   h.fire("turn_start");
-  h.request();
+  h.request(options.payload);
   const args = options.block ? blocked : { status: "complete" };
   const signal = options.outcome === "cancelled" ? AbortSignal.abort() : undefined;
   const update = await h.update(signal, args);
@@ -574,6 +578,18 @@ async function updateTurn(h: Host, options: UpdateOptions = {}) {
   message.content = names.map(name => ({ type: "toolCall", id: name, name, arguments: name === "update_goal" ? args : {} }));
   const tools = names.map(name => toolResult(name, name === "update_goal" && update.isError));
   return h.end(message, { tools });
+}
+
+
+const AUTO_WAVE_BYTES = 44 * 1024 * 1024;
+const LAYER1_BYTES = 48 * 1024 * 1024;
+
+function payloadWithBytes(target: number) {
+  const base = { model: model.id, input: [{ role: "user", content: "" }], reasoning: { effort: "medium" } };
+  const filler = "x".repeat(target - estimatePayloadBytes(base));
+  const payload = { ...base, input: [{ role: "user", content: filler }] };
+  assert.equal(estimatePayloadBytes(payload), target);
+  return payload;
 }
 
 test("update_goal exposes a flat enum and requires a concrete reason, active goal, signal and budget", async t => {
@@ -2021,6 +2037,7 @@ test("missing preparations fall back between compactions but stale preparations 
     if (reason === "replaced") await h.command("--replace other");
     if (reason === "extension") h.fire("session_compact", { fromExtension: true });
     if (reason.startsWith("session_")) h.fire(reason, { reason: "resume" });
+    if (h.goal?.status === "paused") await h.command("resume");
     h.branch.push(invocation("old"), compaction, invocation("fresh"), compaction, upstream, invocation("post"));
     const scan = t.mock.method(h.ctx.sessionManager, "getBranch");
     h.fire("session_compact", { fromExtension: false });
@@ -2096,6 +2113,7 @@ test("tree and fork isolate identical summaries; an actual wave draft supersedes
   assert.deepEqual(projectedContracts(h), []);
   manager.branch(leaf);
   h.fire("session_tree");
+  if (h.goal.status === "paused") await h.command("resume");
   assert.deepEqual(projectedContracts(h), [content]);
   // Same summary, token count and timestamp (hence same digest), new id.
   const boundary = manager.getEntry(compactionId);
@@ -2110,10 +2128,12 @@ test("tree and fork isolate identical summaries; an actual wave draft supersedes
   assert.deepEqual(projectedContracts(h), []);
   manager.branch(leaf);
   h.fire("session_tree");
+  if (h.goal.status === "paused") await h.command("resume");
   assert.deepEqual(projectedContracts(h), [content]);
   const observer = new Host(t);
   bindSession(observer, manager);
   observer.fire("session_start", { reason: "startup" });
+  if (observer.goal.status === "paused") await observer.command("resume");
   assert.deepEqual(projectedContracts(observer), [content]);
   h.goal.maxTurnsPerWave = 1;
   const draft = waveDraft(await h.turn(toolRequest(), { tools: 2 }));
@@ -2121,12 +2141,14 @@ test("tree and fork isolate identical summaries; an actual wave draft supersedes
   manager.appendCompaction(draft.summary, draft.firstKeptEntryId, 120, draft.details, true);
   assert.deepEqual(projectedContracts(observer), []);
   observer.fire("session_start", { reason: "startup" });
+  if (observer.goal.status === "paused") await observer.command("resume");
   assert.deepEqual(projectedContracts(observer), []);
   for (const target of [leaf, compactionId]) {
     const previous = manager.getSessionId();
     manager.createBranchedSession(target);
     assert.notEqual(manager.getSessionId(), previous);
     observer.fire("session_start", { reason: "fork" });
+    if (observer.goal.status === "paused") await observer.command("resume");
     assert.deepEqual(projectedContracts(observer), target === leaf ? [content] : []);
   }
 });
@@ -2526,15 +2548,86 @@ test("reload pauses, branch navigation restores only the selected branch, and ne
   h.branch = saved;
   h.fire("session_tree");
   assert.ok(h.state.goalGeneration > gen);
-  assert.equal(h.goal.status, "active");
+  assert.equal(h.goal.status, "paused");
+  assert.match(h.notices.at(-1)!, /Goal paused after restore.*\/goal resume/);
   assert.equal(h.state.persistent.enabled, true);
+  await h.command("resume");
+  assert.equal(h.goal.status, "active");
+  assert.equal(h.startMessage.details.kind, "resumed");
   h.fire("session_start", { reason: "new" });
   assert.equal(h.state.goal, null);
   assert.equal(h.state.persistent.enabled, false);
   for (const reason of ["fork", "resume", "startup"]) {
     h.fire("session_start", { reason });
     assert.equal(h.goal.objective, "task");
+    assert.equal(h.goal.status, "paused");
+    await h.command("resume");
+    assert.equal(h.goal.status, "active");
   }
+});
+
+test("tree restore defers the paused snapshot and reload flushes the frozen wall time", async t => {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  let now = 14_461_000;
+  t.mock.method(Date, "now", () => now);
+  for (const mode of ["immediate", "casual", "veto"]) {
+    const h = new Host(t);
+    const manager = SessionManager.inMemory(h.cwd);
+    bindSession(h, manager);
+    await h.command("--wall 2h task");
+    h.goal.wallStartedAt = 1000;
+    h.goal.wallPausedAccumMs = 0;
+    h.goal.updatedAt = 61_000;
+    h.loop.persist(h.ctx);
+    const activeLeaf = manager.getLeafId()!;
+    const beforeTree = manager.getBranch().length;
+    h.fire("session_tree");
+    assert.equal(h.goal.status, "paused", mode);
+    assert.equal(manager.getBranch().length, beforeTree, `${mode}: /tree must not append entries`);
+    assert.equal(activeWallSec(h.goal, now), 60, mode);
+    if (mode === "casual") {
+      manager.appendMessage({ role: "user", content: "casual", timestamp: now });
+      manager.appendMessage({ ...assistant("casual reply"), timestamp: now });
+      assert.notEqual(manager.getLeafId(), activeLeaf);
+    }
+    if (mode === "veto") h.fire("session_before_switch", { reason: "new" });
+    h.fire("session_shutdown", { reason: "reload" });
+    const flushed = manager.getBranch().at(-1);
+    assert.equal(flushed?.type, "custom", mode);
+    assert.ok(flushed && flushed.type === "custom");
+    assert.equal(flushed.customType, STATE_TYPE);
+    const saved = flushed.data as PersistedSnapshot;
+    assert.equal(saved.goal?.status, "paused");
+    assert.equal(saved.goal.wallPausedAccumMs, 60_000);
+    const restarted = new Host(t);
+    bindSession(restarted, manager);
+    restarted.fire("session_start", { reason: "reload" });
+    assert.equal(restarted.goal.id, h.goal.id, mode);
+    assert.equal(restarted.goal.status, "paused", mode);
+    assert.equal(activeWallSec(restarted.goal, now), 60, mode);
+    await restarted.command("resume");
+    assert.equal(restarted.goal.status, "active", mode);
+    assert.equal(restarted.startMessage.details.kind, "resumed", mode);
+    assert.equal(activeWallSec(restarted.goal, now), 60, mode);
+  }
+});
+
+test("reload flush warns when the paused tree snapshot cannot be persisted", async t => {
+  const h = new Host(t);
+  await h.command("--wall 2h task");
+  h.fire("session_tree");
+  assert.equal(h.goal.status, "paused");
+  const notify = t.mock.method(h.ctx.ui, "notify");
+  const original = h.loop.pi.appendEntry;
+  h.loop.pi.appendEntry = () => { throw new Error("ENOSPC"); };
+  try {
+    h.fire("session_shutdown", { reason: "reload" });
+  } finally {
+    h.loop.pi.appendEntry = original;
+  }
+  assert.ok(notify.mock.calls.some(call =>
+    call.arguments[0] === "Could not save paused goal state before reload; active wall time may drift on next load." &&
+    call.arguments[1] === "warning"));
 });
 
 async function lateBoundary(h: Host, type: "turn_end" | "agent_before_settle", veto: boolean, fork = false) {
@@ -2890,7 +2983,8 @@ test("baseline capture is cancellable before any goal, snapshot, linked mode or 
     assert.equal(h.loop.pendingCreate, undefined);
     assert.equal(h.aborted, 0);
     assert.equal(h.state.persistent.enabled, false);
-    assert.equal(h.notices.length, 0);
+    assert.deepEqual(h.notices, action === "generation"
+      ? ["The active goal changed while preparing the new goal. Re-run /goal."] : [], action);
     const replaced = action.endsWith("new goal");
     assert.equal(h.state.snapshot().goal?.objective, replaced ? "new goal" : undefined);
     assert.equal(h.sent.length, replaced ? 1 : 0);
@@ -3272,8 +3366,76 @@ test("the original baseline survives resume, wave rotation, native compaction an
   assert.equal(restoreFromBranch({ getBranch: () => [wave] })?.goal?.initialWorkspaceFp, baseline);
   h.fire("session_compact", { fromExtension: false });
   h.fire("session_tree");
+  assert.equal(h.goal.status, "paused");
   assert.equal(h.goal.initialWorkspaceFp, baseline);
   assert.equal(h.goal.initialWorkspaceFpState, "captured");
+  await h.command("resume");
+  assert.equal(h.goal.initialWorkspaceFp, baseline);
+  await h.turn();
+  assert.equal(snapshot(await h.settle()).goal?.status, "complete");
+});
+
+test("v1.2.0 captured baselines fail closed while v1.2.1 proves 5 MiB binary edits", async t => {
+  for (const dirty of [false, true]) {
+    const h = new Host(t);
+    execFileSync("git", ["init", "--quiet"], { cwd: h.cwd });
+    writeFileSync(h.file("tracked.txt"), "base");
+    execFileSync("git", ["add", "tracked.txt"], { cwd: h.cwd });
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "base"],
+      { cwd: h.cwd });
+    if (dirty) writeFileSync(h.file("tracked.txt"), "modified");
+    await h.command("--verify true task");
+    const saved = h.state.snapshot();
+    Reflect.deleteProperty(saved.goal!, "initialWorkspaceFpVersion");
+    saved.goal!.initialWorkspaceFp = "legacy-v120-binary-digest";
+    const current = await computeWorkspaceFingerprint(h.cwd);
+    assert.notEqual(current.fp, saved.goal!.initialWorkspaceFp);
+    h.branch = [{ type: "custom", customType: STATE_TYPE, data: saved }];
+    h.fire("session_tree");
+    assert.equal(h.goal.initialWorkspaceFpVersion, undefined);
+    assert.equal(h.goal.status, "paused");
+    await h.command("resume");
+    await h.turn();
+    assert.equal((await h.settle())?.continue, true);
+    assert.equal(h.goal.status, "active");
+    assert.equal(h.goal.lastVerifyStatus, null);
+    assert.match(h.goal.lastVerifySummary!, /no workspace or deliverable change/);
+    assert.equal((await h.update()).isError, false);
+    await h.turn();
+    assert.equal(snapshot(await h.settle()).goal?.status, "complete");
+  }
+  for (const version of [1, 3]) {
+    const h = new Host(t);
+    await h.command("--verify true task");
+    const invalid = h.state.snapshot();
+    invalid.goal!.initialWorkspaceFpVersion = version as unknown as 2;
+    assert.equal(restoreFromBranch({ getBranch: () => [{ type: "custom", customType: STATE_TYPE, data: invalid }] }), undefined);
+    const older = h.state.snapshot();
+    Reflect.deleteProperty(older.goal!, "initialWorkspaceFpVersion");
+    older.goal!.initialWorkspaceFp = "legacy-v120-binary-digest";
+    h.branch = [
+      { type: "custom", customType: STATE_TYPE, data: older },
+      { type: "custom", customType: STATE_TYPE, data: invalid },
+    ];
+    h.fire("session_tree");
+    assert.equal(h.goal.initialWorkspaceFpVersion, undefined);
+    assert.equal(h.goal.status, "paused");
+    await h.command("resume");
+    await h.turn();
+    assert.equal((await h.settle())?.continue, true);
+    assert.equal(h.goal.status, "active");
+    assert.equal(h.goal.lastVerifyStatus, null);
+    assert.match(h.goal.lastVerifySummary!, /no workspace or deliverable change/);
+  }
+  const h = new Host(t);
+  execFileSync("git", ["init", "--quiet"], { cwd: h.cwd });
+  writeFileSync(h.file("blob.bin"), Buffer.alloc(5 * 1024 * 1024, 0));
+  execFileSync("git", ["add", "blob.bin"], { cwd: h.cwd });
+  execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "base"],
+    { cwd: h.cwd });
+  await h.command("--verify true task");
+  assert.equal(h.goal.initialWorkspaceFpVersion, 2);
+  writeFileSync(h.file("blob.bin"), Buffer.alloc(5 * 1024 * 1024, 1));
   await h.turn();
   assert.equal(snapshot(await h.settle()).goal?.status, "complete");
 });
@@ -3294,6 +3456,8 @@ test("legacy 1.0.2 and 1.1.0 snapshots retain zero-edit mechanical completion", 
     h.fire("session_tree");
     assert.equal(h.goal.initialWorkspaceFpState, "legacy");
     assert.equal(h.goal.initialWorkspaceFp, null);
+    assert.equal(h.goal.status, "paused");
+    await h.command("resume");
     await h.turn();
     assert.equal(snapshot(await h.settle()).goal?.status, "complete");
   }
@@ -3468,4 +3632,438 @@ test("pending input yields before verification, then natural completion releases
   assert.equal(h.goal.status, "complete");
   assert.equal(h.state.persistent.origin, "manual");
   assert.equal(existsSync(h.file("done")), true);
+});
+
+test("estimatePayloadBytes tracks JSON bytes, shared references, binary views and cycles", () => {
+  const plain = {
+    model: model.id, input: [{ role: "user", content: "hello ✓" }],
+    tools: [{ type: "function", parameters: { a: 1, b: true, c: null, d: "x" } }],
+    ignored: undefined,
+  };
+  const actual = Buffer.byteLength(JSON.stringify(plain), "utf8");
+  const estimated = estimatePayloadBytes(plain);
+  assert.ok(Math.abs(estimated - actual) / actual <= 0.1, `${estimated} vs ${actual}`);
+  assert.equal(estimatePayloadBytes({ a: 1, ignored: undefined }), estimatePayloadBytes({ a: 1 }));
+  assert.equal(estimatePayloadBytes([undefined]), Buffer.byteLength(JSON.stringify([undefined]), "utf8"));
+  const dagStarted = performance.now();
+  let dag: unknown = "x";
+  for (let i = 0; i < 32; i++) dag = [dag, dag];
+  let dagExpected = 3;
+  for (let i = 0; i < 32; i++) dagExpected = 3 + 2 * dagExpected;
+  assert.equal(estimatePayloadBytes(dag), dagExpected);
+  assert.ok(performance.now() - dagStarted < 500);
+  const unicode = { text: "Привет 🛠️".repeat(100) };
+  const unicodeActual = Buffer.byteLength(JSON.stringify(unicode), "utf8");
+  assert.ok(Math.abs(estimatePayloadBytes(unicode) - unicodeActual) / unicodeActual <= 0.1);
+  const large = "A".repeat(51 * 1024 * 1024);
+  assert.equal(estimatePayloadBytes(large), large.length + 2);
+  const image = { type: "image", data: "A".repeat(6 * 1024 * 1024) };
+  const shared = estimatePayloadBytes(Array(8).fill(image));
+  assert.ok(shared >= 48 * 1024 * 1024 && shared <= 48 * 1024 * 1024 + 1024, String(shared));
+  const sharedSmall = Array(8).fill({ a: "x".repeat(100), b: 1 });
+  const sharedJson = Buffer.byteLength(JSON.stringify(sharedSmall), "utf8");
+  assert.ok(Math.abs(estimatePayloadBytes(sharedSmall) - sharedJson) / sharedJson <= 0.1);
+  const view = new Uint8Array(new ArrayBuffer(8 * 1024 * 1024));
+  const buffer = new ArrayBuffer(8 * 1024 * 1024);
+  assert.equal(estimatePayloadBytes(view), view.byteLength);
+  assert.equal(estimatePayloadBytes(buffer), buffer.byteLength);
+  assert.ok(estimatePayloadBytes({ view }) >= view.byteLength + 2);
+  const started = performance.now();
+  for (let i = 0; i < 50; i++) estimatePayloadBytes(view);
+  assert.ok(performance.now() - started < 500);
+  const cyclic: Record<string, unknown> = { text: "abc" };
+  cyclic.self = cyclic;
+  assert.ok(estimatePayloadBytes(cyclic) > 0);
+  const cyclicArray: unknown[] = [];
+  cyclicArray.push(cyclicArray);
+  assert.ok(Number.isFinite(estimatePayloadBytes(cyclicArray)));
+});
+
+test("auto context rotates at 44 MiB payload bytes even when token usage is unknown", async t => {
+  const below = payloadWithBytes(AUTO_WAVE_BYTES - 1);
+  const at = payloadWithBytes(AUTO_WAVE_BYTES);
+  {
+    const h = new Host(t);
+    await h.command("--wave-context auto task");
+    h.useTokens(null);
+    const decision = await h.turn(toolRequest(), { tools: 1, payload: below });
+    assert.equal(waveDraft(decision), undefined);
+    assert.equal(h.goal.currentWave, 1);
+  }
+  for (const maxRequestBytes of [undefined, 32 * 1024 * 1024, 48 * 1024 * 1024, 512 * 1024 * 1024]) {
+    const h = new Host(t);
+    if (maxRequestBytes !== undefined) h.ctx.model = { ...model, inputLimits: { maxRequestBytes } };
+    await h.command("--wave-context auto task");
+    h.useTokens(null);
+    const decision = await h.turn(toolRequest(), { tools: 1, payload: at });
+    const wave = waveDraft(decision);
+    assert.ok(wave, String(maxRequestBytes));
+    assert.equal(wave.firstKeptEntryId, null);
+    assert.equal(h.goal.currentWave, 2);
+  }
+  {
+    const h = new Host(t);
+    await h.command("--wave-context auto task");
+    h.useTokens(50_000, 1_000_000);
+    assert.ok(waveDraft(await h.turn(toolRequest(), { tools: 1, payload: at })));
+  }
+  for (const flags of ["--no-waves", "--wave-context 80%"]) {
+    const h = new Host(t);
+    await h.command(`${flags} task`);
+    h.useTokens(0);
+    const decision = await h.turn(toolRequest(), { tools: 1, payload: at });
+    assert.equal(waveDraft(decision), undefined, flags);
+    assert.equal(h.goal.currentWave, 1);
+  }
+  const ceiling = payloadWithBytes(LAYER1_BYTES);
+  for (const unknownUsage of [false, true]) {
+    const h = new Host(t);
+    writeFileSync(h.file("report"), "existing evidence");
+    await h.command("--wave-turns 15 --deliverable report task");
+    for (let i = 1; i < 15; i++) await h.turn(toolRequest([`call-${i}`]), { tools: 1 });
+    if (unknownUsage) h.usage = undefined;
+    else h.useTokens(1000);
+    const decision = await updateTurn(h, { payload: ceiling });
+    assert.ok(waveDraft(decision), String(unknownUsage));
+    assert.equal(h.goal.currentWave, 2);
+  }
+});
+
+test("HTTP 413 rotates one fresh wave, blocks on immediate repeat and resets after a completed turn", async t => {
+  const tooLarge = "Provider API error (413): payload too large";
+  for (const waves of ["", "--waves 0"]) {
+    const h = new Host(t);
+    await h.command(`${waves} --verify false task`);
+    await h.turn(assistant("", tooLarge), { status: 413 });
+    assert.equal(h.goal.turnsInWave, 1);
+    const first = await h.settle();
+    const wave = waveDraft(first);
+    assert.ok(wave, waves);
+    assert.equal(wave.firstKeptEntryId, null);
+    assert.equal(first?.continue, true);
+    assert.deepEqual([h.goal.currentWave, h.goal.turnsInWave, h.goal.status], [2, 0, "active"]);
+    await h.turn(assistant("", tooLarge), { status: 413 });
+    assert.equal(h.goal.turnsInWave, 1);
+    const second = await h.settle();
+    assert.equal(second?.continue, false);
+    assert.equal(waveDraft(second), undefined);
+    assert.equal(h.goal.status, "blocked");
+    assert.equal(h.goal.currentWave, 2);
+    assert.equal(h.goal.blocker, "Provider request exceeded byte-size limit (payload too large). " +
+      "Native compaction may retain recent images; run /goal resume then /goal wave (or /compact, then /goal resume).");
+  }
+  const h = new Host(t);
+  await h.command("--verify false task");
+  await h.turn(assistant("", tooLarge), { status: 413 });
+  assert.ok(waveDraft(await h.settle()));
+  assert.equal(h.goal.currentWave, 2);
+  await h.turn(toolRequest(), { tools: 1 });
+  await h.settle();
+  assert.equal(h.goal.status, "active");
+  await h.turn(assistant("", tooLarge), { status: 413 });
+  const recovered = await h.settle();
+  assert.ok(waveDraft(recovered));
+  assert.equal(h.goal.currentWave, 3);
+});
+
+test("413 byte-size failures block with guidance when waves are disabled or compaction competes", async t => {
+  const cases: [number | undefined, string][] = [
+    [413, "Payload Too Large"], [undefined, "OpenAI API error (413): payload too large"],
+    [undefined, "413 Request Entity Too Large"], [undefined, "413: payload too large"],
+    [undefined, '{"error":{"code":"request_too_large"}}'],
+    [400, "decoded body exceeds 50331648 bytes"], [400, "request bodies must be at most 50331648 bytes"],
+  ];
+  for (const [status, message] of cases) {
+    const h = new Host(t);
+    await h.command("--no-waves task");
+    await h.turn(assistant("", message), { status });
+    const decision = await h.settle();
+    assert.equal(decision?.continue, false, `${status}: ${message}`);
+    assert.equal(waveDraft(decision), undefined);
+    assert.equal(h.goal.status, "blocked");
+    assert.equal(h.goal.currentWave, 1);
+    assert.match(h.goal.blocker!, /^Provider request exceeded byte-size limit \(payload too large\)\./);
+  }
+  const h = new Host(t);
+  await h.command("task");
+  await h.turn(assistant("", "413 request too large"), { status: 413 });
+  const decision = await h.settle([compaction]);
+  assert.equal(decision?.continue, false);
+  assert.deepEqual(decision?.entries?.filter(entry => entry.type === "compaction"), [compaction]);
+  assert.equal(h.goal.status, "blocked");
+  assert.equal(h.goal.currentWave, 1);
+});
+
+test("413 classification prefers the current turn error over a stale projected 429", async t => {
+  const current = "HTTP 400: decoded body exceeds 50331648 bytes";
+  const stale = "429 rate limit exceeded";
+  {
+    const h = new Host(t);
+    await h.command("--wave-context auto task");
+    await h.turn(assistant("", current), { status: 400 });
+    h.last = assistant("", stale);
+    const decision = await h.settle();
+    const wave = waveDraft(decision);
+    assert.ok(wave);
+    assert.equal(wave.firstKeptEntryId, null);
+    assert.equal(decision?.continue, true);
+    assert.equal(h.goal.status, "active");
+    assert.notEqual(h.goal.status, "usage_limited");
+    assert.equal(h.goal.currentWave, 2);
+    assert.equal(h.state.backoffTimer, undefined);
+    await h.turn(assistant("", current), { status: 400 });
+    h.last = assistant("", stale);
+    const second = await h.settle();
+    assert.equal(waveDraft(second), undefined);
+    assert.equal(second?.continue, false);
+    assert.equal(h.goal.status, "blocked");
+    assert.match(h.goal.blocker!, /^Provider request exceeded byte-size limit/);
+  }
+  {
+    const h = new Host(t);
+    await h.command("--no-waves task");
+    await h.turn(assistant("", current), { status: 400 });
+    h.last = assistant("", stale);
+    const decision = await h.settle();
+    assert.equal(decision?.continue, false);
+    assert.equal(waveDraft(decision), undefined);
+    assert.equal(h.goal.status, "blocked");
+    assert.notEqual(h.goal.status, "usage_limited");
+    assert.equal(h.goal.currentWave, 1);
+    assert.equal(h.state.backoffTimer, undefined);
+    assert.equal(h.goal.blocker, "Provider request exceeded byte-size limit (payload too large). " +
+      "Native compaction may retain recent images; run /goal resume then /goal wave (or /compact, then /goal resume).");
+  }
+});
+
+test("413 recovery respects async cancellation, replacement and budget exhaustion", async t => {
+  slowGit(t);
+  for (const action of ["input", "escape", "pause", "clear", "replace"]) {
+    const h = new Host(t, action === "escape" ? "tui" : "rpc");
+    await h.command("task");
+    const original = h.goal.id;
+    await h.turn(assistant("", "413 request too large"), { status: 413 });
+    const settling = h.settle();
+    await waitForFile(h.file("git-pid"));
+    if (action === "input") h.fire("input");
+    else if (action === "escape") h.terminal!("\x1b");
+    else if (action === "pause" || action === "clear") await h.command(action);
+    else await h.command("--replace replacement task");
+    assert.equal(await settling, undefined, action);
+    await assertProbeGone(h);
+    if (action === "pause") {
+      assert.equal(h.goal.status, "paused");
+      assert.equal(h.goal.blocker, null);
+    } else if (action === "clear") {
+      assert.equal(h.state.goal, null);
+    } else if (action === "replace") {
+      assert.equal(h.goal.objective, "replacement task");
+      assert.equal(h.goal.status, "active");
+      assert.equal(h.goal.blocker, null);
+    } else {
+      assert.equal(h.goal.id, original);
+      assert.equal(h.goal.status, "active");
+      assert.equal(h.goal.blocker, null);
+      assert.equal(h.goal.currentWave, 1);
+    }
+  }
+  createExecutableShim(t, "git", "#!/bin/sh\necho $$ > git-pid\nexec sleep 0.2\n");
+  for (const kind of ["wall", "tokens", "max_waves"]) {
+    const h = new Host(t);
+    await h.command(`${kind === "max_waves" ? "--waves 1 " : ""}task`);
+    await h.turn(assistant("", "413 request too large"), { status: 413 });
+    const settling = h.settle();
+    if (kind !== "max_waves") {
+      await waitForFile(h.file("git-pid"));
+      if (kind === "wall") {
+        h.goal.wallBudgetSec = 1;
+        h.goal.wallStartedAt = Date.now() - 2000;
+      } else {
+        h.goal.tokenBudget = 1;
+        h.goal.tokensUsed = 10;
+      }
+    }
+    const decision = await settling;
+    assert.equal(decision?.continue, false, kind);
+    assert.equal(h.goal.status, "budget_limited", kind);
+    assert.equal(h.goal.budgetExceededReason, kind === "tokens" ? "tokens" : kind, kind);
+    assert.equal(h.goal.blocker, null, kind);
+  }
+});
+
+test("Layer-1 payload warnings emit once per compaction window and only when persistent is enabled", async t => {
+  const below = payloadWithBytes(LAYER1_BYTES - 1);
+  const at = payloadWithBytes(LAYER1_BYTES);
+  const h = new Host(t);
+  h.ctx.model = { ...model, id: "other-model" };
+  await h.command("on", "persist");
+  const warnings = () => h.notices.filter(message => message.startsWith("Request payload is"));
+  h.request(below);
+  assert.equal(warnings().length, 0);
+  h.request(at);
+  assert.deepEqual(warnings(), [
+    "Request payload is ~48 MiB (approaching provider 48–64 MiB limit, often from retained images). " +
+    "Run /compact before hitting HTTP 413.",
+  ]);
+  h.request(at);
+  assert.equal(warnings().length, 1);
+  h.branch.push({ type: "compaction", id: "c1", summary: "s", tokensBefore: 10, timestamp: Date.now() });
+  h.fire("session_compact", { fromExtension: false });
+  h.request(at);
+  assert.equal(warnings().length, 2);
+  const disabled = new Host(t);
+  disabled.ctx.model = { ...model, id: "other-model" };
+  disabled.request(at);
+  assert.equal(disabled.notices.filter(message => message.startsWith("Request payload is")).length, 0);
+  const active = new Host(t);
+  await active.command("--persistent task");
+  active.request(at);
+  assert.equal(active.notices.filter(message => message.startsWith("Request payload is")).length, 0);
+});
+
+test("read-only tool sessions skip redundant active-tool updates on goal turns", async t => {
+  const h = new Host(t);
+  const calls: string[][] = [];
+  const original = h.loop.pi.setActiveTools;
+  h.loop.pi.getActiveTools = () => ["read", "grep"];
+  h.loop.pi.getAllTools = (() => [{ name: "read" }, { name: "grep" }]) as ExtensionAPI["getAllTools"];
+  h.loop.pi.setActiveTools = (tools: string[]) => {
+    calls.push(tools);
+    original(tools);
+  };
+  await h.command("work");
+  assert.equal(calls.length, 0);
+  await h.turn(toolRequest(), { tools: 1 });
+  await h.settle();
+  assert.equal(calls.length, 0);
+});
+
+test("status bar becomes inactive after switching from Astra to a non-Astra model", async t => {
+  const h = new Host(t);
+  await h.command("on", "persist");
+  assert.equal(h.statuses.at(-1)?.[1], "Persistent");
+  const other = { ...model, id: "other-model" };
+  h.ctx.model = other;
+  h.fire("model_select", { model: other });
+  assert.equal(h.statuses.at(-1)?.[1], "Persistent (inactive)");
+  h.ctx.model = model;
+  h.fire("model_select", { model });
+  assert.equal(h.statuses.at(-1)?.[1], "Persistent");
+});
+
+test("replacement confirmation reports a superseded create but stays silent on manual cancellation", async t => {
+  {
+    const h = new Host(t, "tui");
+    await h.command("first");
+    const confirmation = latch();
+    let signal: AbortSignal | undefined;
+    h.ctx.ui.confirm = async (_, _text, options) => {
+      signal = options?.signal;
+      await confirmation.ready;
+      return true;
+    };
+    const replacing = h.command("second");
+    assert.ok(signal && !signal.aborted);
+    h.state.clear();
+    h.loop.persist(h.ctx);
+    assert.ok(signal.aborted);
+    confirmation.release();
+    await replacing;
+    assert.equal(h.state.goal, null);
+    assert.deepEqual(h.notices, ["The active goal changed while preparing the new goal. Re-run /goal."]);
+  }
+  {
+    const h = new Host(t, "tui");
+    await h.command("first");
+    const before = h.state.snapshot();
+    const confirmation = latch();
+    let signal: AbortSignal | undefined;
+    h.ctx.ui.confirm = async (_, _text, options) => {
+      signal = options?.signal;
+      await confirmation.ready;
+      return true;
+    };
+    const replacing = h.command("second");
+    h.terminal!("\x1b");
+    assert.ok(signal?.aborted);
+    confirmation.release();
+    await replacing;
+    assert.deepEqual(h.state.snapshot(), before);
+    assert.equal(h.notices.length, 0);
+  }
+});
+
+test("transport, gateway and websocket failures enter bounded idle backoff", async t => {
+  const cases: [string, number?][] = [
+    ["ECONNRESET"], ["read ECONNRESET while streaming"], ["fetch failed"], ["socket hang up"],
+    ["socket connection was closed"], ["other side closed"], ["websocket_connection_limit_reached"],
+    ["websocket closed"], ["stream ended before message_stop"], ["ended the response before it was complete"],
+    ["upstream_stream_read_error"], ["upstream request failed"], ["internal server error"],
+    ["request timed out"], ["upstream", 408], ["upstream", 500], ["upstream", 520], ["upstream", 522],
+    ["upstream", 524], ["upstream", 525], ["upstream", 529],
+  ];
+  for (const [message, status] of cases) {
+    const h = new Host(t);
+    await h.command("task");
+    const goal = await failedRequest(h, message, status);
+    assert.equal(goal.status, "usage_limited", `${status}: ${message}`);
+    assert.equal(goal.quotaWaits, 1, `${status}: ${message}`);
+    assert.ok(goal.nextRetryAt && goal.nextRetryAt > Date.now(), `${status}: ${message}`);
+    assert.ok(h.state.backoffTimer, `${status}: ${message}`);
+  }
+});
+
+test("hard account quotas stop immediately without scheduling retries while rolling limits back off", async t => {
+  const hard = [
+    "429 insufficient_quota", "Monthly usage limit reached", "Monthly Google AI Ultra allowance reached",
+    "GoUsageLimitError: limit", "FreeUsageLimitError", "You reached your monthly plan allowance",
+  ];
+  for (const message of hard) {
+    const h = new Host(t);
+    await h.command("--quota-waits 5 task");
+    h.goal.quotaWaits = 2;
+    await h.turn(assistant("", message), { status: 429 });
+    const decision = await h.settle();
+    assert.equal(decision?.continue, false, message);
+    assert.equal(h.goal.status, "usage_limited", message);
+    assert.equal(h.goal.nextRetryAt, null, message);
+    assert.equal(h.goal.quotaWaits, 2, message);
+    assert.equal(h.goal.blocker, message, message);
+    assert.equal(h.state.backoffTimer, undefined, message);
+    const event = decision?.entries?.find(entry => entry.type === "custom_message");
+    assert.ok(event?.type === "custom_message" && isRecord(event.details), message);
+    assert.equal(event.details.blocker, message, message);
+    await h.command("status");
+    assert.ok(h.notices.at(-1)!.includes(message), message);
+  }
+  for (const message of ["429 subscription_sharing_usage_limit_exceeded", "429 rate limit exceeded"]) {
+    const h = new Host(t);
+    await h.command("task");
+    const goal = await failedRequest(h, message, 429);
+    assert.equal(goal.status, "usage_limited", message);
+    assert.equal(goal.quotaWaits, 1, message);
+    assert.ok(goal.nextRetryAt && goal.nextRetryAt > Date.now(), message);
+    assert.ok(h.state.backoffTimer, message);
+  }
+});
+
+test("plan limits, SSE permanent errors and ordinary numbers block immediately", async t => {
+  const cases: [number | undefined, string][] = [
+    [400, "GPT-6.3 Astra is not available on the Free plan"],
+    [403, "GPT-6.3 Astra is not available on the Free plan"],
+    [400, "out of budget"], [403, "out of budget"],
+    [200, '{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}'],
+    [200, '{"type":"error","error":{"type":"authentication_error","message":"bad"}}'],
+    [undefined, "line 500 failed"], [200, "line 500 failed"],
+  ];
+  for (const [status, message] of cases) {
+    const h = new Host(t);
+    await h.command("task");
+    const goal = await failedRequest(h, message, status);
+    assert.equal(goal.status, "blocked", `${status}: ${message}`);
+    assert.equal(goal.quotaWaits, 0, `${status}: ${message}`);
+    assert.equal(goal.nextRetryAt, null, `${status}: ${message}`);
+    assert.equal(h.state.backoffTimer, undefined, `${status}: ${message}`);
+    assert.match(goal.blocker!, /^Provider error: /);
+  }
 });

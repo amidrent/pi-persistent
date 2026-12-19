@@ -77,6 +77,7 @@ export interface GoalState extends GoalConfig {
   falseDoneIntercepts: number;
   initialWorkspaceFp: string | null;
   initialWorkspaceFpState: InitialBaseline["state"];
+  initialWorkspaceFpVersion?: 2;
   lastWorkspaceFp: string | null;
   lastWorkspaceFpComplete: boolean;
   lastErrorHash: string | null;

@@ -33,7 +33,7 @@ async function git(work: Workspace, args: string[], expectedExit?: number): Prom
   const remaining = work.budget.deadlineMs - Date.now();
   try {
     const { stdout } = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", ...args], {
-      cwd: work.cwd, encoding: "buffer", signal: work.budget.signal, maxBuffer: 1 << 20,
+      cwd: work.cwd, encoding: "buffer", signal: work.budget.signal, maxBuffer: 4 << 20,
       timeout: Math.max(1, Math.min(15_000, remaining)), killSignal: "SIGKILL",
     });
     checkTime(work.budget);
@@ -106,7 +106,10 @@ async function walkDirectory(work: Workspace, dir: string): Promise<void> {
 async function hashDirty(work: Workspace, root: string, raw: Buffer): Promise<void> {
   // --no-renames gives exactly one NUL-terminated pathname per status record.
   const status = new TextDecoder("utf-8", { fatal: true }).decode(raw);
-  for (const record of status.split("\0").filter(Boolean).sort()) {
+  const records = status.split("\0").filter(Boolean).sort();
+  work.count += records.length;
+  if (work.count > MAX_ENTRIES) throw new Error("Workspace exceeds 20000 entries");
+  for (const record of records) {
     checkTime(work.budget);
     const name = record.slice(3);
     if (!name || record[2] !== " ") throw new Error("Malformed git status");
@@ -129,7 +132,7 @@ async function hashGit(work: Workspace, root: string): Promise<void> {
   section(work, "status", status!);
   await hashDirty(work, root, status!);
   if (work.incomplete) return;
-  const flags = ["--no-ext-diff", "--no-textconv", "--binary", "--", "."];
+  const flags = ["--raw", "--no-abbrev", "--no-ext-diff", "--no-textconv", "--no-renames", "-z", "--", "."];
   section(work, "unstaged", (await git(work, ["diff", ...flags]))!);
   section(work, "staged", (await git(work, ["diff", "--cached", ...flags]))!);
 }

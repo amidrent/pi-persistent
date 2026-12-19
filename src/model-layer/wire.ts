@@ -1,4 +1,4 @@
-import type { Model } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, getSupportedThinkingLevels, type Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRecord, type PersistentState } from "../types.ts";
 import { anchorDigest, PersistentControls } from "./controls.ts";
@@ -69,7 +69,19 @@ function splitInput(input: unknown[]) {
 
 function mappedEffort(route: RouteInfo, level: ModelContext["thinkingLevel"], baseline: string): string {
   if (!level) return baseline;
-  return route.model.thinkingLevelMap?.[level] ?? (level === "off" ? "none" : level);
+  const map = route.model.thinkingLevelMap;
+  if (!map || !Object.hasOwn(map, level)) return level === "off" ? "none" : level;
+  const mapped = map[level];
+  if (typeof mapped === "string") return mapped;
+  const clamped = clampThinkingLevel(route.model, level);
+  if (typeof map[clamped] === "string") return map[clamped];
+  if (clamped !== "off" && (!Object.hasOwn(map, clamped) || map[clamped] !== null)) return clamped;
+  const rejected = (baseline === "none" && map.off === null) || (baseline === "minimal" && map.minimal === null);
+  if (!rejected) return baseline;
+  for (const candidate of getSupportedThinkingLevels(route.model)) {
+    if (typeof map[candidate] === "string") return map[candidate];
+  }
+  return "low";
 }
 
 function withEffort(body: Body, effort: string): Body {

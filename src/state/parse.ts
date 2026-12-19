@@ -203,9 +203,16 @@ function simpleCommand(name: string): name is "pause" | "clear" | "wave" | "stat
   return ["pause", "clear", "wave", "status"].includes(name);
 }
 
+const subcommands = new Set(["status", "pause", "resume", "clear", "wave", "statusbar"]);
+
 function parseGoalWords(args: Word[]): GoalCommand {
   if (!args.length) return { kind: "status" };
-  const first = args[0].quoted ? "" : args[0].text;
+  const head = args[0];
+  const lower = head.text.toLowerCase();
+  if (!head.quoted && subcommands.has(lower) && head.text !== lower) {
+    return { kind: "error", error: "Goal subcommands are lowercase. Use /goal <lower> or quote/use -- to create a goal." };
+  }
+  const first = head.quoted ? "" : head.text;
   if (first === "statusbar") return statusBar(args);
   if (first === "resume") {
     const { objective, config } = parseFlags(args.slice(1), true);

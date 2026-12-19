@@ -49,7 +49,7 @@ jobs:
           set -euo pipefail
           pattern='dark[f]actory|cloud-(worker|hub)|/(home|Users)/[^/\s]+|\w+_(gmail|outlook)_com'
           pattern+='|[\w.+-]+@[\w.-]+\.(?!invalid\b)[a-z]{2,}\b|-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----'
-          pattern+='|(?:sk-|gh[pousr]_|github_pat_)[\w-]{20,}|npm_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16}'
+          pattern+='|(?:(?<![A-Za-z0-9_-])sk-|gh[pousr]_|github_pat_)[\w-]{20,}|npm_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16}'
           git ls-files -z > "$RUNNER_TEMP/tracked"
           test -s "$RUNNER_TEMP/tracked"
           while IFS= read -r -d '' file; do

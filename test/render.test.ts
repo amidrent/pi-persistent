@@ -102,6 +102,7 @@ test("the status bar clears idle or hidden text and combines mode, wave and usag
   updateStatusBar(ctx, state.data);
   state.setPersistent("manual");
   updateStatusBar(ctx, state.data);
+  updateStatusBar(ctx, state.data, false);
   state.data.statusBarEnabled = false;
   updateStatusBar(ctx, state.data);
   assert.deepEqual(calls, [
@@ -109,6 +110,7 @@ test("the status bar clears idle or hidden text and combines mode, wave and usag
     ["pi-persistent", "Persistent"],
     ["pi-persistent", "Goal active · W2 · 8 tokens · 3s"],
     ["pi-persistent", "Persistent · Goal active · W2 · 8 tokens · 3s"],
+    ["pi-persistent", "Persistent (inactive) · Goal active · W2 · 8 tokens · 3s"],
     ["pi-persistent", undefined],
   ]);
 });

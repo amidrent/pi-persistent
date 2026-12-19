@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.1 — 2026-12-19
+
+- Trigger automatic context waves at the estimated 44 MiB provider payload limit, warn once per compaction window at 48 MiB, and recover from HTTP 413 / byte-size payload errors with one fresh wave before actionable review.
+- Use metadata-only Git diffs and version captured baselines so large binary or partial-staging changes remain observable without falsely auto-completing pre-1.2.1 snapshots.
+- Align virtual model thinking levels and explicit `null` thinking-level mappings with Pi 1.10.0 Astra capabilities.
+- Match Pi 1.10.0 transient retry classification: retry HTTP 408/5xx, transport/websocket/stream drops and rolling usage limits, while stopping immediately on hard monthly/account quotas and permanent 4xx/SSE errors.
+- Pause active goals on every restore (`startup`, `resume`, `fork`, `reload`, `tree`) without charging offline wall time, flush paused snapshots after `/tree` on reload, and reject case-variant `/goal` subcommands.
+- Keep read-only `--tools` sessions from re-syncing goal tools, show `Persistent (inactive)` for non-Astra routes, and report superseded goal creation.
+
 ## 1.2.0 — 2026-12-18
 
 - Show context usage, the wave trigger and Pi's compaction boundary in `/goal status` and `/persist status`. Warn once when a physical Astra reserve override differs from the selected persistent alias.

@@ -5,7 +5,7 @@ import type { SessionState } from "../state/store.ts";
 import type { GoalEventKind, GoalState } from "../types.ts";
 
 export type PursuitKind = "active" | "resumed" | "continuation";
-export interface PendingCreate { generation: number; controller: AbortController }
+export interface PendingCreate { generation: number; controller: AbortController; superseded: boolean }
 
 /** The part of the goal loop used by slash commands and tools. */
 export interface LoopHost {
@@ -17,6 +17,7 @@ export interface LoopHost {
   pendingCreate?: PendingCreate;
   waitForQuotaIdle?: () => Promise<void> | undefined;
   warnOverrideMismatch(ctx: ExtensionContext, model?: Model<Api>): boolean;
+  refreshStatusBar(ctx: ExtensionContext, model?: Model<Api>): void;
   recordPendingBlock(goal: GoalState, reason: string): void;
   clearPendingBlock(): void;
   cancelPendingCreate(): boolean;

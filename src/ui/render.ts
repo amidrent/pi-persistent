@@ -93,10 +93,10 @@ export function describeGoal(data: PersistedSnapshot, thresholds?: EffectiveThre
   ].filter(Boolean).join("\n");
 }
 
-export function updateStatusBar(ctx: ExtensionContext, data: PersistedSnapshot): void {
+export function updateStatusBar(ctx: ExtensionContext, data: PersistedSnapshot, wireEligible = true): void {
   const { goal, persistent, statusBarEnabled } = data;
   const parts: string[] = [];
-  if (persistent.enabled) parts.push("Persistent");
+  if (persistent.enabled) parts.push(wireEligible ? "Persistent" : "Persistent (inactive)");
   if (goal) parts.push(`Goal ${goal.status} · W${goal.currentWave} · ${usage(goal)}`);
   ctx.ui.setStatus("pi-persistent", statusBarEnabled && parts.length ? parts.join(" · ") : undefined);
 }

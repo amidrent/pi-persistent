@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { once } from "node:events";
@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { CONTRACT_ANCHOR_TYPE, EVENT_TYPE, isRecord, STATE_TYPE, type PersistedSnapshot } from "../src/types.ts";
@@ -21,7 +22,7 @@ const physical = "gpt-6.3-astra";
 const virtual = physical + "-persistent";
 type ToolPlan = { name: "bash" | "read" | "codemode" | "create_goal" | "update_goal"; input: Json };
 type OutputPlan = "text" | ToolPlan | ToolPlan[];
-type Plan = OutputPlan | "hold" | "reject" | "other-error" | "complete" | "read" | "read-log" | "quota" | "unavailable" | "truncated";
+type Plan = OutputPlan | "hold" | "reject" | "other-error" | "complete" | "read" | "read-log" | "quota" | "unavailable" | "truncated" | "too-large";
 type Json = Record<string, unknown>;
 interface Body {
   model: string;
@@ -99,6 +100,11 @@ class LocalResponses {
       const code = plan === "quota" ? "rate_limit" : "subscription_sharing_user_unavailable";
       res.writeHead(plan === "quota" ? 429 : 503, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: { code, message: plan === "quota" ? "Rate limit exceeded" : code } }));
+      return;
+    }
+    if (plan === "too-large") {
+      res.writeHead(413, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { type: "invalid_request_error", code: "request_too_large", message: "Request too large" } }));
       return;
     }
     this.respondToTurn(res, plan);
@@ -365,6 +371,7 @@ function observer(root: string, point: Observer) {
   writeFileSync(file, `
     import { appendFileSync, existsSync } from "node:fs";
     import { setTimeout as delay } from "node:timers/promises";
+import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
     export default function (pi) {
       const point = ${JSON.stringify(point)};
       const barrier = point === "passive-settled" ? "settled" : point;
@@ -566,19 +573,23 @@ async function compactActiveGoal(rpc: Rpc) {
   writeFileSync(path.join(rpc.cwd, "evidence.txt"), "retained evidence");
   await rpc.run("/goal --no-progress 1 --verify false inspect evidence", ["read", "text"]);
   assert.equal(rpc.state.goal?.status, "blocked");
+  const baseline = rpc.state.goal?.initialWorkspaceFp;
+  assert.ok(typeof baseline === "string");
   // Navigate to the real active turn_end snapshot just before settlement. This
-  // leaves Pi idle for manual compaction without editing JSONL or faking hooks.
+  // pauses the goal without editing JSONL or faking hooks.
   const active = (await rpc.entries()).filter(e => e.customType === STATE_TYPE && isRecord(e.data) &&
     isRecord(e.data.goal) && e.data.goal.status === "active" && e.data.goal.totalTurns === 2).at(-1);
   assert.ok(active && typeof active.id === "string");
   await rpc.command(`/restore-branch ${active.id}`);
+  assert.ok(rpc.notices.some(message => message.startsWith("Goal paused after restore")));
   await rpc.command("/goal status");
-  assert.match(rpc.notices.at(-1)!, /^Goal active/);
+  assert.match(rpc.notices.at(-1)!, /^Goal paused/);
   rpc.local.plans.push("text");
   const result = await rpc.call("compact");
   assert.match(String(result.summary), /Local result/);
   assert.match(JSON.stringify(rpc.local.requests.at(-1)?.input), /earlier user history/);
-  assert.equal(rpc.state.goal?.status, "active");
+  assert.equal(rpc.state.goal?.status, "paused");
+  assert.equal(rpc.state.goal?.initialWorkspaceFp, baseline);
   const records = rpc.persistedEntries();
   assert.equal(records[0].id, id);
   const compaction = records.find(e => e.type === "compaction");
@@ -591,7 +602,7 @@ async function compactActiveGoal(rpc: Rpc) {
   assert.equal(data.compactionId, compaction.id);
   // The activity index belongs to the frozen anchor, not the resume trigger.
   assert.match(data.content, /"recentTools":\[\{"tool":"read".*"status":"ok"/);
-  return { id, frozen: data.content };
+  return { id, frozen: data.content, baseline };
 }
 
 function assertFrozenPayload(body: Body, frozen: string, trigger: string) {
@@ -608,27 +619,45 @@ function assertFrozenPayload(body: Body, frozen: string, trigger: string) {
 for (const mode of ["reload", "paused restart", "active restart"]) {
   test(`RPC native compact restores exactly one frozen contract after ${mode}`, async t => {
     const rpc = await fixture(t, true, "persistence");
-    const { id, frozen } = await compactActiveGoal(rpc);
+    const { id, frozen, baseline } = await compactActiveGoal(rpc);
     if (mode === "reload") {
       await rpc.command("/reload");
       assert.ok(rpc.notices.includes("started: reload"));
-      assert.ok(rpc.notices.some(message => message.startsWith("Goal paused after reload")));
-    } else {
-      if (mode === "paused restart") await rpc.command("/goal pause");
+    } else if (mode === "paused restart") {
       await rpc.restart();
+    } else {
+      rpc.local.plans.push("hold");
+      const before = rpc.local.requests.length;
+      const started = await rpc.call("prompt", { message: "unrelated busy prompt" });
+      assert.equal(started.disposition, "started");
+      await rpc.until(() => rpc.local.requests.length === before + 1, "held unrelated request");
+      await rpc.command("/goal resume");
+      assert.equal(rpc.state.goal?.status, "active");
+      await rpc.close("SIGTERM");
+      await rpc.restart();
+      assert.equal(await rpc.sessionId(), id);
+      assert.ok(rpc.notices.some(message => message.startsWith("Goal paused after restore")), JSON.stringify(rpc.notices));
     }
     assert.equal(await rpc.sessionId(), id);
     await rpc.command("/goal status");
-    const active = mode === "active restart";
-    assert.match(rpc.notices.at(-1)!, active ? /^Goal active/ : /^Goal paused/);
+    assert.match(rpc.notices.at(-1)!, /^Goal paused/);
     const user = "continue with the same objective";
-    const requests = await rpc.run(active ? user : "/goal resume", ["text"]);
+    const casual = await rpc.run(user, ["text"]);
+    assert.equal(casual.length, 1);
+    const casualPayload = JSON.stringify(casual[0]);
+    assert.ok(casualPayload.includes(user));
+    assert.equal(casualPayload.includes(frozen), false);
+    assert.doesNotMatch(casualPayload, /"recentTools"/);
+    await rpc.command("/goal status");
+    assert.match(rpc.notices.at(-1)!, /^Goal paused/);
+    const requests = await rpc.run("/goal resume", ["text"]);
     assert.equal(requests.length, 1);
-    const resume = rpc.persistedEntries().find(e => e.customType === EVENT_TYPE && isRecord(e.details) && e.details.kind === "resumed");
-    if (active) assert.equal(resume, undefined);
-    else assert.ok(typeof resume?.content === "string" && !resume.content.includes('"recentTools"'));
-    assertFrozenPayload(requests[0], frozen, active ? user : String(resume?.content));
+    const resume = rpc.persistedEntries().filter(e => e.customType === EVENT_TYPE &&
+      isRecord(e.details) && e.details.kind === "resumed").at(-1);
+    assert.ok(typeof resume?.content === "string" && !resume.content.includes('"recentTools"'));
+    assertFrozenPayload(requests[0], frozen, String(resume?.content));
     assert.equal(rpc.state.goal?.status, "blocked");
+    assert.equal(rpc.state.goal?.initialWorkspaceFp, baseline);
   });
 }
 
@@ -1324,6 +1353,86 @@ test("Pi RPC tool-created goals can arm backoff without a prior goal command or 
   await rpc.command("/goal pause");
   assert.equal(rpc.local.requests.length, 2);
   assert.doesNotMatch(JSON.stringify(await rpc.call("get_messages")), /\/goal status/);
+});
+
+
+test("RPC get_available_models matches supported thinking levels on physical and virtual Astra", async t => {
+  const rpc = await fixture(t);
+  let last = "";
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const { models } = await rpc.call("get_available_models");
+    const raw = Array.isArray(models) ? models as unknown[] : [];
+    let ready = true;
+    last = "";
+    for (const provider of ["openai", "openai-codex"]) {
+      const pair = raw.filter((model): model is Json => isRecord(model) && model.provider === provider &&
+        (model.id === physical || model.id === virtual));
+      if (pair.length !== 2) {
+        ready = false;
+        last = `${provider}: expected physical and virtual models`;
+        break;
+      }
+      const byId = new Map<string, Model<Api>>(pair.map(model => [String(model.id), model as unknown as Model<Api>]));
+      const expected = getSupportedThinkingLevels(byId.get(physical)!);
+      const actual = getSupportedThinkingLevels(byId.get(virtual)!);
+      last = `${provider}: physical=${expected.join(",")} virtual=${actual.join(",")}`;
+      if (expected.length === 0 || expected.join(",") !== actual.join(",")) {
+        ready = false;
+        break;
+      }
+    }
+    if (ready) return;
+    await delay(25);
+  }
+  assert.fail(`virtual thinking levels did not match physical levels: ${last}`);
+});
+
+test("RPC HTTP 413 rotates one fresh wave then blocks on an immediate repeat", async t => {
+  const rpc = await fixture(t, true);
+  rpc.local.plans.push("too-large", "too-large");
+  await rpc.command("/goal task");
+  await rpc.until(() => {
+    try { return rpc.state.goal?.status === "blocked"; } catch { return false; }
+  }, "413 terminal block", 15_000);
+  assert.equal(rpc.local.requests.length, 2);
+  assert.equal(rpc.state.goal?.currentWave, 2);
+  assert.equal(rpc.state.goal?.blocker, "Provider request exceeded byte-size limit (payload too large). " +
+    "Native compaction may retain recent images; run /goal resume then /goal wave (or /compact, then /goal resume).");
+  const waves = (await rpc.entries()).filter(entry => entry.type === "compaction");
+  assert.equal(waves.length, 1);
+  assert.match(String(waves[0].summary), /Goal handoff for wave 2/);
+  assert.ok(rpc.settlements.some(settlement => settlement.aborted === false));
+  rpc.checkClean();
+});
+
+test("RPC HTTP 413 blocks directly with actionable guidance when waves are disabled", async t => {
+  const rpc = await fixture(t, true);
+  const requests = await rpc.run("/goal --no-waves task", ["too-large"]);
+  assert.equal(requests.length, 1);
+  assert.equal(rpc.state.goal?.status, "blocked");
+  assert.equal(rpc.state.goal?.currentWave, 1);
+  assert.equal(rpc.state.goal?.blocker, "Provider request exceeded byte-size limit (payload too large). " +
+    "Native compaction may retain recent images; run /goal resume then /goal wave (or /compact, then /goal resume).");
+  const waves = (await rpc.entries()).filter(entry => entry.type === "compaction");
+  assert.equal(waves.length, 0);
+  rpc.checkClean();
+});
+
+test("RPC 5 MiB binary edit completes a verified goal without unprovenPass", async t => {
+  const rpc = await fixture(t, true);
+  execFileSync("git", ["init", "--quiet"], { cwd: rpc.cwd });
+  writeFileSync(path.join(rpc.cwd, "blob.bin"), Buffer.alloc(5 * 1024 * 1024, 0));
+  execFileSync("git", ["add", "blob.bin"], { cwd: rpc.cwd });
+  execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "base"],
+    { cwd: rpc.cwd });
+  const command = "node -e \"require('fs').writeFileSync('blob.bin', Buffer.alloc(5*1024*1024, 1))\"";
+  const requests = await rpc.run("/goal --verify 'test -s blob.bin' update blob", [bash(command), "text"]);
+  assert.equal(requests.length, 2);
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.equal(rpc.state.goal?.lastVerifyStatus, "pass");
+  assert.doesNotMatch(String(rpc.state.goal?.lastVerifySummary ?? ""), /no workspace or deliverable change/);
+  assert.equal(rpc.state.goal?.initialWorkspaceFpVersion, 2);
+  rpc.checkClean();
 });
 
 for (const end of ["fork", "EOF", "SIGTERM", "SIGHUP", "ordinary"] as const) {

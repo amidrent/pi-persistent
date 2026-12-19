@@ -155,13 +155,15 @@ Pi looks up `compaction.modelOverrides` by **selected** model. If a physical Ast
 
 By default, a long sequence of tool calls can stay in the same wave. `auto` rotates when estimated usage reaches 85% of `contextWindow - reserveTokens`, rounded down. For a 1,000,000-token window with 400,000 reserved, that is **510,000 tokens**. Pi's current settings for the selected model take precedence over the global reserve, then the 16,384-token default. A virtual selection does not use an override for the physical model. If automatic compaction is off or the reserve consumes the whole window, the threshold is 75% of the full window. Unknown usage after compaction does not trigger a context-based wave.
 
+`auto` also rotates when the estimated outgoing provider payload reaches **44 MiB**, even if token usage is unknown after compaction and regardless of `model.inputLimits.maxRequestBytes`. Deferred evidence replies require payload bytes below **48 MiB**. If a provider still rejects a request as too large (HTTP 413, `request_too_large`, or a decoded-body byte limit), Pi Persistent rotates one fresh wave even after Pi's own overflow compaction, then blocks with recovery guidance if the fresh wave repeats or waves are disabled. Persistent sessions without an active goal warn once per compaction window when a request payload reaches roughly 48 MiB, often from retained images.
+
 Saved goals keep their original triggers, including the 1.0.2 defaults of 15 turns and 75%. Change them on resume with `/goal resume --wave-turns 0 --wave-context auto`. This does not reset turn counts or lift exhausted budgets. To opt into the previous behavior for a new goal, pass `--wave-turns 15 --wave-context 75%`.
 
 At the exact turn cap or a context boundary, a successful `update_goal` **last in the tool batch** gets one natural reply to report evidence if there is room before compaction. This also applies on the last wave. Hard budgets and forced rotations still win. Another tool turn or a failed settlement triggers the deferred rotation, even if compaction has since lowered usage. A final wave cannot bypass `--waves`.
 
 ### Surviving compaction
 
-Native compaction saves an immutable `<goal_contract>` for an unfinished goal, including when paused. It contains the objective, checks, deliverables, budget usage and latest verification evidence. Pi Persistent injects it only during active pursuit, after retained messages and hidden guards whose `details.compactionId` identifies this boundary. A reload pauses active pursuit; use `/goal resume`. Restart, fork and `/tree` recover only the selected branch's matching anchor. A new wave supersedes it. If persistence fails, the session can still use the in-memory copy, but recovery after restart or reload is not guaranteed.
+Native compaction saves an immutable `<goal_contract>` for an unfinished goal, including when paused. It contains the objective, checks, deliverables, budget usage and latest verification evidence. Pi Persistent injects it only during active pursuit, after retained messages and hidden guards whose `details.compactionId` identifies this boundary. A reload, restart, resume, fork or `/tree` pauses an active goal without charging offline wall time; use `/goal resume` to continue. `/tree` appends nothing until `/reload`, which flushes the frozen paused snapshot. Restart, fork and `/tree` recover only the selected branch's matching anchor. Manual `/compact` while a turn is running aborts the active turn and pauses the goal; resume with `/goal resume`. A new wave supersedes it. If persistence fails, the session can still use the in-memory copy, but recovery after restart or reload is not guaranteed.
 
 Wave handoffs carry the same evidence. Both can include up to five recent masked-log paths and a short index of up to ten tool calls, prioritizing unresolved ones. The index contains only tool names, call IDs and statuses, never arguments or output. Recheck the files and rerun relevant checks before relying on past results.
 
@@ -179,7 +181,7 @@ Use Escape or Ctrl+C in the TUI, or `/goal pause` or `/goal clear` in either int
 
 Streaming abort pauses the goal. An abort during `update_goal` reaches the verifier through Pi's native signal. Cancellation and timeouts stop the shell verifier's detached process group. Git probes stop the direct Git child; filesystem checks observe deadlines between operations.
 
-Normal autonomous continuations happen before settlement. After Pi finishes its own retries, the goal can retry rate limits, overload, HTTP 502/503/504, transient service unavailability and Responses streams that ended before a terminal event. They share the `--quota-waits` allowance. Permanent 400/401/403/404 errors block rather than enter backoff, apart from the single confirmed effort fallback above.
+Normal autonomous continuations happen before settlement. After Pi finishes its own retries, the goal can retry rate limits, overload, rolling usage limits, HTTP 408/500/502/503/504/520/522/524/525/529, transport errors (`ECONNRESET`, `fetch failed`, socket/WebSocket drops), transient service unavailability and interrupted Responses streams. They share the `--quota-waits` allowance. Hard monthly or account quotas (`insufficient_quota`, `GoUsageLimitError`, monthly allowance limits) stop immediately without a retry timer. Permanent HTTP 400/401/403/404 errors and SSE-wrapped permanent errors block rather than enter backoff, apart from the single confirmed effort fallback above.
 
 Backoff waits settle immediately and run on a cancellable timer. New input, another run, a session switch or shutdown cancels the wait. BB Stop closes the RPC session. In standalone Pi 1.10.0 RPC, raw `abort` alone does not signal an already running natural-yield verification or idle timer. Send `/goal pause`, `/goal clear` or close stdin for those cases.
 
@@ -199,7 +201,7 @@ npm run check
 npm run test:mutants
 ```
 
-The load check intentionally searches for a nonexistent model. The mutation runner checks 15 mutations in a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. Tests use TAP on Node 22 and 24 and probe alternate executable directories when `/tmp` is mounted `noexec`.
+The load check intentionally searches for a nonexistent model. The mutation runner checks 19 mutations in a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. Tests use TAP on Node 22 and 24 and probe alternate executable directories when `/tmp` is mounted `noexec`.
 
 ### CI and publishing
 

@@ -10,9 +10,12 @@ import { mechanical } from "./prompts.ts";
 export function syncGoalTools(pi: ExtensionAPI, active: boolean): void {
   const original = pi.getActiveTools();
   const desired = new Set(original);
-  desired.add("create_goal");
+  const registered = typeof pi.getAllTools === "function"
+    ? new Set(pi.getAllTools().map(tool => tool.name)) : undefined;
+  const canAdd = (name: string) => registered === undefined || registered.has(name);
+  if (canAdd("create_goal")) desired.add("create_goal");
   for (const name of ["get_goal", "update_goal"]) {
-    if (active) desired.add(name);
+    if (active && canAdd(name)) desired.add(name);
     else desired.delete(name);
   }
   if (desired.size !== original.length || original.some(name => !desired.has(name))) {

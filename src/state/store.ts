@@ -32,6 +32,7 @@ function newGoal(request: GoalRequest, generation: number, now: number, baseline
     maskedToolOutputs: 0, maskedBytesSaved: 0, recentMaskedLogs: [], quotaWaits: 0, nextRetryAt: null,
     noProgressStreak: 0, falseDoneIntercepts: 0,
     initialWorkspaceFp: baseline?.fp ?? null, initialWorkspaceFpState: baseline?.state ?? "legacy",
+    ...(baseline?.state === "captured" ? { initialWorkspaceFpVersion: 2 as const } : {}),
     lastWorkspaceFp: null, lastWorkspaceFpComplete: false,
     lastErrorHash: null, lastErrorTail: null, lastVerifyStatus: null,
     lastVerifyExitCode: null, lastVerifySummary: null,
@@ -123,6 +124,7 @@ const goalFields: Record<keyof GoalState, Check> = {
   noProgressStreak: count, falseDoneIntercepts: count,
   initialWorkspaceFp: missingOr(nullableText),
   initialWorkspaceFpState: missingOr(oneOf("captured", "incomplete", "legacy")),
+  initialWorkspaceFpVersion: missingOr(v => v === 2),
   lastWorkspaceFp: nullableText, lastWorkspaceFpComplete: flag, lastErrorHash: nullableText,
   lastErrorTail: nullableText, lastVerifyStatus: oneOf(null, "pass", "fail"),
   lastVerifyExitCode: nullableCount, lastVerifySummary: nullableText, lastTurnDigest: nullableText,
@@ -263,8 +265,14 @@ export class SessionState {
     this.data = saved ?? initialSnapshot();
     this.data.goalGeneration = Math.max(generation, this.goalGeneration);
     this.advance();
-    const paused = reason === "reload" && this.goal?.status === "active";
-    if (paused) this.transition("paused", now);
+    const paused = reason !== "new" && this.goal?.status === "active";
+    if (paused) {
+      const goal = this.goal!;
+      const freezeAt = reason === "reload" ? now : Math.min(now, Math.max(goal.wallStartedAt, goal.updatedAt));
+      this.transition("paused", freezeAt);
+      goal.updatedAt = now;
+      goal.wallStartedAt = now;
+    }
     return { restored: !!saved, paused };
   }
 

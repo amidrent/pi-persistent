@@ -330,6 +330,9 @@ test("registered virtual routes forward the selected level to the same provider 
     const alias = registered.get(model.provider)!;
     assert.equal(alias.id, model.id + "-persistent");
     assert.deepEqual([alias.contextWindow, alias.maxTokens, alias.input], [272000, 128000, ["text", "image"]]);
+    assert.deepEqual(alias.thinkingLevels,
+      model.provider === "openai" ? ["low", "medium", "high", "xhigh", "max"]
+        : ["minimal", "low", "medium", "high", "xhigh", "max"]);
     const virtual = { ...model, api: "pi-virtual", id: alias.id };
     const request = { model: virtual, thinkingLevel: "off" as const, reason: "user" as const, messages: [] };
     const selected = await alias.route(request, ctx(virtual, false, model) as ExtensionContext);
@@ -378,7 +381,12 @@ test("registry sync is per instance and only re-registers changed, valid physica
   });
   registerVirtualModels(pi);
   sync();
-  const stock = { ...openai, contextWindow: 272000, maxTokens: 128000, input: ["text", "image"] as Model<Api>["input"] };
+  type LevelMap = NonNullable<Model<Api>["thinkingLevelMap"]>;
+  const openaiMap: LevelMap = { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
+  const codexMap: LevelMap = { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
+  const stock: Model<Api> = { ...openai, contextWindow: 272000, maxTokens: 128000, input: ["text", "image"],
+    thinkingLevelMap: openaiMap };
+  const codexStock: Model<Api> = { ...codex, thinkingLevelMap: codexMap };
   live.set(openai.provider, stock);
   for (const bad of [{ ...codex, api: "pi-virtual" }, { ...codex, maxTokens: 0 }, { ...codex, contextWindow: -1 },
     { ...codex, id: "other" }, { ...codex, input: ["invalid"] } as unknown as Model<Api>, openai]) {
@@ -386,12 +394,13 @@ test("registry sync is per instance and only re-registers changed, valid physica
     sync();
     assert.equal(seen.length, 2);
   }
-  live.set(codex.provider, codex);
+  live.set(codex.provider, codexStock);
   sync();
   sync();
   assert.equal(seen.length, 3);
   assert.equal(seen[2].provider, codex.provider);
   assert.deepEqual([seen[2].contextWindow, seen[2].maxTokens, seen[2].input], [100000, 4000, ["text"]]);
+  assert.deepEqual(seen[2].thinkingLevels, ["minimal", "low", "medium", "high", "xhigh", "max"]);
   live.set(openai.provider, { ...stock, name: "new name" });
   sync();
   assert.equal(seen.length, 3);
@@ -402,8 +411,50 @@ test("registry sync is per instance and only re-registers changed, valid physica
     sync();
   }
   assert.deepEqual(seen.slice(3).map(m => m.provider), ["openai", "openai", "openai"]);
+  stock.thinkingLevelMap = { ...openaiMap, high: null };
+  live.set(openai.provider, stock);
+  sync();
+  sync();
+  assert.equal(seen.length, 7);
+  assert.deepEqual(seen[6].thinkingLevels, ["low", "medium", "xhigh", "max"]);
   registerVirtualModels({ ...pi });
-  assert.equal(seen.length, 8);
+  assert.equal(seen.length, 9);
+});
+
+test("explicit null thinking levels never emit unsupported none or minimal efforts", () => {
+  function deactivationEffort(
+    model: Model<Api>, map: Model<Api>["thinkingLevelMap"], level: "off" | "minimal", baseline: string,
+  ): string | undefined {
+    const wire = new WireAdapter();
+    const state = new SessionState();
+    const configured = { ...model, thinkingLevelMap: map };
+    const context = { ...ctx(configured), thinkingLevel: level as ExtensionContext["thinkingLevel"] };
+    state.setPersistent("manual");
+    const first = payload();
+    first.reasoning = { effort: baseline, summary: "auto" };
+    wire.prepare(first, context, state.persistent);
+    state.setPersistent(null);
+    const next = payload();
+    next.reasoning = { effort: baseline, summary: "auto" };
+    const off = wire.prepare(next, context, state.persistent)!;
+    assert.equal(updates(off).length, 2);
+    return wire.ledger.updates.at(-1)?.effort;
+  }
+  const openaiMap = { off: null, minimal: null, low: "low", high: "high" };
+  for (const level of ["off", "minimal"] as const) {
+    for (const baseline of ["none", "medium"]) {
+      assert.equal(deactivationEffort(openai, openaiMap, level, baseline), "low", `${level}/${baseline}`);
+    }
+  }
+  const codexMap = { off: null, minimal: "low", low: "low", high: "high" };
+  for (const level of ["off", "minimal"] as const) {
+    for (const baseline of ["none", "minimal", "medium"]) {
+      assert.equal(deactivationEffort(codex, codexMap, level, baseline), "low", `${level}/${baseline}`);
+    }
+  }
+  const sparse = { low: "minimal" };
+  assert.equal(deactivationEffort(openai, sparse, "off", "medium"), "none");
+  assert.equal(deactivationEffort(openai, sparse, "minimal", "medium"), "minimal");
 });
 
 test("owned virtual models resolve and authenticate only their same-provider physical models", () => {
