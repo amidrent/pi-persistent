@@ -2,6 +2,12 @@
 
 Give Pi a goal, a way to check it, and room to keep working across turns. The extension combines renewable persistent reasoning on compatible Astra models with a session-local goal loop that works with other models too.
 
+![Pi repairs HTTP 413 handling in pi-persistent. The local test retries in wave 2 and blocks on the second 413. Both regression tests pass and Pi completes the goal.](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.gif)
+
+**Pi fixes its own HTTP 413 bug.** In this staged, sped-up recording, Astra uses pi-persistent v1.2.1 to repair a copy of v1.2.0. The RPC test retries in a fresh wave (W1 → W2) and blocks when the local server returns a second 413. Astra’s editing session stays in W1 and completes the goal when both tests pass.
+
+[Silent MP4 (24 seconds)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.mp4) · [Static diagram (PNG)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.png) · [Rebuild the demo](https://github.com/amidrent/pi-persistent/tree/main/scripts/demo)
+
 ```text
 /goal --persistent --verify "npm test" --deliverable dist/report.json Fix the report generator and rebuild the sample report
 ```
