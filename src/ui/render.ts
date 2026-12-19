@@ -1,6 +1,6 @@
 import type { ContextUsage, ExtensionAPI, ExtensionContext, ReadonlyFooterDataProvider, Theme } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
-import type { Usage } from "@earendil-works/pi-ai";
+import type { Api, Model, Usage } from "@earendil-works/pi-ai";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { EVENT_TYPE, type GoalState, type PersistedSnapshot } from "../types.ts";
@@ -170,6 +170,8 @@ export interface PersistentFooterOptions {
   theme: Pick<Theme, "fg" | "bold">;
   footerData: ReadonlyFooterDataProvider;
   getSettings?: () => unknown;
+  getContext?: () => ExtensionContext;
+  getModel?: () => Model<Api> | undefined;
   onDispose?: () => void;
 }
 
@@ -182,7 +184,7 @@ function addUsageTotals(totals: FooterUsageTotals, usage: Usage): void {
 }
 
 export function createPersistentFooter(options: PersistentFooterOptions): Component & { dispose(): void } {
-  const { ctx, tui, theme, footerData, getSettings, onDispose } = options;
+  const { ctx, tui, theme, footerData, getSettings, getContext, getModel, onDispose } = options;
   let disposed = false;
   let cache: FooterCache | undefined;
   const unsubscribe = footerData.onBranchChange(() => tui.requestRender());
@@ -205,12 +207,13 @@ export function createPersistentFooter(options: PersistentFooterOptions): Compon
   const render = (width: number): string[] => {
     if (disposed || !(width > 0)) return [];
     try {
-      const model = ctx.model;
-      const physical = resolvePhysicalModel(ctx);
+      const currentCtx = getContext?.() ?? ctx;
+      const model = getModel ? getModel() : currentCtx.model;
+      const physical = resolvePhysicalModel({ model, modelRegistry: currentCtx.modelRegistry });
       const displayModelId = physical?.id ?? (isOwnedVirtual(model) ? PHYSICAL_ASTRA_ID : model?.id) ?? PHYSICAL_ASTRA_ID;
       const limitsModelKey = `${physical?.provider ?? model?.provider ?? ""}:${physical?.id ?? model?.id ?? ""}:` +
         `${physical?.contextWindow ?? model?.contextWindow ?? 0}`;
-      const sessionManager = ctx.sessionManager;
+      const sessionManager = currentCtx.sessionManager;
       const entries = sessionManager.getEntries();
       const sessionId = sessionManager.getSessionId();
       const leafId = sessionManager.getLeafId?.() ?? null;
@@ -234,7 +237,7 @@ export function createPersistentFooter(options: PersistentFooterOptions): Compon
         }
         stats = {
           sessionId, leafId, entryCount: entries.length, limitsModelKey, usageTotals, latestCacheHitRate,
-          contextUsage: ctx.getContextUsage(),
+          contextUsage: currentCtx.getContextUsage(),
         };
         cache = stats;
       }
@@ -258,7 +261,7 @@ export function createPersistentFooter(options: PersistentFooterOptions): Compon
         statsParts.push(`CH${latestCacheHitRate.toFixed(1)}%`);
       }
       const usingSubscription = model ? (model.provider === "kimi-coding" ||
-        (SUBSCRIPTION_OAUTH_PROVIDERS.has(model.provider) && Boolean(ctx.modelRegistry?.isUsingOAuth?.(model)))) : false;
+        (SUBSCRIPTION_OAUTH_PROVIDERS.has(model.provider) && Boolean(currentCtx.modelRegistry?.isUsingOAuth?.(model)))) : false;
       if (usageTotals.cost > 0 || usingSubscription) {
         statsParts.push(`$${usageTotals.cost.toFixed(3)}${usingSubscription ? " (sub)" : ""}`);
       }
@@ -281,10 +284,11 @@ export function createPersistentFooter(options: PersistentFooterOptions): Compon
         statsLeftWidth = visibleWidth(statsLeft);
       }
       const minPadding = 2;
-      const rightSideWithoutProvider = `${displayModelId} • persistent`;
+      const rightSideWithoutProvider = `${cleanLine(displayModelId)} • persistent`;
       let rightSide = rightSideWithoutProvider;
       if (footerData.getAvailableProviderCount() > 1 && model) {
-        const withProvider = `(${model.provider}) ${rightSideWithoutProvider}`;
+        const provider = cleanLine(model.provider);
+        const withProvider = `(${provider}) ${rightSideWithoutProvider}`;
         if (statsLeftWidth + minPadding + visibleWidth(withProvider) <= width) rightSide = withProvider;
       }
       const rightSideWidth = visibleWidth(rightSide);

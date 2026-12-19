@@ -4323,3 +4323,43 @@ test("custom footer follows /tree branch state and suppresses deferred goal pers
   assert.deepEqual(goal.footerCalls, ["mount", "unmount", "mount"]);
   assert.ok(goal.footerComponent);
 });
+
+test("custom footer refreshes live context and model after an Alt+Shift+P shortcut mount", async t => {
+  const h = new Host(t, "tui");
+  h.flags.set("persistent-all-openai", true);
+  h.fire("session_start", { reason: "startup" });
+  const snapshotModel = { ...model, id: "gpt-6.3-astra", provider: "openai" } as unknown as Model<Api>;
+  const snapshotCtx = { ...h.ctx, model: snapshotModel } as ExtensionContext;
+  Object.defineProperty(snapshotCtx, "model", { value: snapshotModel, writable: false, configurable: false });
+  await h.shortcut!(snapshotCtx);
+  assert.equal(h.state.persistent.enabled, true);
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  const sibling = { ...model, id: "gpt-6.3-other", provider: "openai" } as unknown as Model<Api>;
+  const oauthModels: string[] = [];
+  const nextCtx = {
+    ...h.ctx, model: sibling,
+    modelRegistry: {
+      find: (provider: string, id: string) => provider === "openai" && id === sibling.id ? sibling : undefined,
+      isUsingOAuth: (candidate: Model<Api>) => { oauthModels.push(candidate.id); return true; },
+    },
+  } as unknown as ExtensionContext;
+  h.handlers.get("model_select")!({ type: "model_select", model: sibling }, nextCtx);
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  assert.ok(h.footerComponent);
+  const line = h.footerComponent!.render(160).join("\n");
+  assert.match(line, /\$0\.000 \(sub\)/);
+  assert.match(line, /gpt-6\.3-other • persistent/);
+  assert.doesNotMatch(line, /gpt-6\.3-astra • persistent/);
+  assert.ok(oauthModels.length > 0 && oauthModels.every(id => id === "gpt-6.3-other"));
+});
+
+test("custom footer unmounts even when /persist off cannot append state to disk", async t => {
+  const h = new Host(t, "tui");
+  await h.command("on", "persist");
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  h.loop.pi.appendEntry = () => { throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); };
+  await assert.rejects(h.command("off", "persist"), /ENOSPC/);
+  assert.equal(h.state.persistent.enabled, false);
+  assert.deepEqual(h.footerCalls, ["mount", "unmount"]);
+  assert.equal(h.footerComponent, undefined);
+});

@@ -407,6 +407,20 @@ test("persistent footer shows the physical display id and restricts subscription
   assert.match(narrow, /gpt-6\.3-astra • persistent$/);
 });
 
+test("persistent footer sanitizes custom model ids and providers", () => {
+  const model: FooterModel = {
+    api: "openai-responses", provider: "openai\n\x1b[31m",
+    id: "gpt-custom\n\t\x1b[31mred\x1b[0m", contextWindow: 128000,
+  };
+  const h = makeFooter({
+    model, registryPhysical: undefined, providers: 2,
+    usage: { tokens: 0, contextWindow: 128000, percent: 0 },
+  });
+  const rawLines = h.component.render(200);
+  for (const line of rawLines) assert.doesNotMatch(line, /\x1b|[\x00-\x1f\x7f]/);
+  assert.match(plainLines(rawLines)[1], /\(openai\) gpt-custom red • persistent$/);
+});
+
 test("persistent footer mirrors Pi context precedence, warning colors and live auto compaction", () => {
   const { theme } = ansiTheme();
   const h = makeFooter({

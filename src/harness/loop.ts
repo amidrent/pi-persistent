@@ -407,6 +407,8 @@ export class GoalLoop implements LoopHost {
   private customFooterToken: symbol | null = null;
   private unmountingFooter = false;
   private footerSuperseded = false;
+  private footerContext: Ctx | null = null;
+  private footerModel: Model<Api> | undefined = undefined;
 
   constructor(readonly pi: ExtensionAPI) {}
 
@@ -571,32 +573,37 @@ export class GoalLoop implements LoopHost {
       this.footerSuperseded = true;
       try { this.refreshStatusBar(ctx); } catch { /* The runtime may already be replaced. */ }
     }
+    this.footerContext = null;
+    this.footerModel = undefined;
   }
 
   refreshStatusBar(ctx: Ctx, model: Model<Api> | undefined = ctx.model): void {
+    this.footerContext = ctx;
+    this.footerModel = model;
     const routeCtx = { model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" as const };
     const wireEligible = resolveRoute(routeCtx, this.wire.allOpenAI) !== undefined;
     const shouldMount = this.shouldMountCustomFooter(ctx, model);
     if (shouldMount && this.customFooterToken === null) {
       const token = Symbol("pi-persistent-footer");
-      let mounted = false;
       try {
         ctx.ui.setFooter((tui, theme, footerData) => {
           const component = createPersistentFooter({
             ctx, tui, theme, footerData,
             getSettings: () => this.pi.getSettings?.(),
-            onDispose: () => this.onFooterDispose(token, ctx),
+            getContext: () => this.footerContext ?? ctx,
+            getModel: () => this.footerModel,
+            onDispose: () => this.onFooterDispose(token, this.footerContext ?? ctx),
           });
-          mounted = true;
           this.customFooterToken = token;
           return component;
         });
       } catch {
         if (this.customFooterToken === token) this.customFooterToken = null;
       }
-      if (!mounted && this.customFooterToken === token) this.customFooterToken = null;
     } else if (!shouldMount && this.customFooterToken !== null) {
       this.customFooterToken = null;
+      this.footerContext = null;
+      this.footerModel = undefined;
       this.unmountingFooter = true;
       try { ctx.ui.setFooter?.(undefined); } catch {} finally { this.unmountingFooter = false; }
     }
@@ -619,7 +626,12 @@ export class GoalLoop implements LoopHost {
 
   persist(ctx: Ctx, sync?: "on-dispatch"): void {
     this.pendingTreePause = null;
-    this.pi.appendEntry(STATE_TYPE, this.state.snapshot());
+    try {
+      this.pi.appendEntry(STATE_TYPE, this.state.snapshot());
+    } catch (error) {
+      if (sync !== "on-dispatch") this.refreshStatusBar(ctx);
+      throw error;
+    }
     // Dispatch decides whether tools belong to this run before changing Pi's loadout.
     if (sync !== "on-dispatch") this.sync(ctx);
   }
@@ -1502,6 +1514,8 @@ export class GoalLoop implements LoopHost {
       this.resetSession();
       this.customFooterToken = null;
       this.footerSuperseded = false;
+      this.footerContext = null;
+      this.footerModel = undefined;
       this.unsubscribe?.();
       this.unsubscribe = undefined;
     });
