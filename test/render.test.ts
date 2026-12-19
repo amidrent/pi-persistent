@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
+import { sep } from "node:path";
 import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
-import type { ExtensionAPI, ExtensionContext, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type {
+  ContextUsage, ExtensionAPI, ExtensionContext, MessageRenderer, ReadonlyFooterDataProvider, SessionEntry, Theme,
+} from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { SessionState } from "../src/state/store.ts";
 import { EVENT_TYPE } from "../src/types.ts";
 import { resolveEffectiveThresholds } from "../src/state/pi-config.ts";
-import { describeGoal, formatDuration, formatOverrideWarning, formatThresholdHud, registerRenderer, updateStatusBar } from "../src/ui/render.ts";
+import {
+  createPersistentFooter, describeGoal, formatCwdForFooter, formatDuration, formatOverrideWarning, formatPiTokens,
+  formatThresholdHud, registerRenderer, updateStatusBar,
+} from "../src/ui/render.ts";
 
 const now = Date.UTC(2026, 0, 1);
 const objective = "\x1b[31mInspect\x1b[0m\tfiles\x07";
@@ -188,5 +196,380 @@ test("the registered renderer ignores missing and malformed event details", () =
     { ...details, tokens: "many" }, { ...details, wave: Infinity }, { ...details, verify: {} },
     { ...details, objective: [] }, { ...details, blocker: 42 }]) {
     assert.equal(render(renderer, bad, true), undefined);
+  }
+});
+
+type FooterModel = Pick<Model<Api>, "api" | "provider" | "id" | "contextWindow">;
+const footerPhysical: FooterModel = {
+  api: "openai-responses", provider: "openai", id: "gpt-6.3-astra", contextWindow: 1_000_000,
+};
+const footerVirtual: FooterModel = {
+  api: "pi-virtual", provider: "openai", id: "gpt-6.3-astra-persistent", contextWindow: 272_000,
+};
+
+function usageEntry(input: number, output: number, cacheRead: number, cacheWrite: number, cost: number) {
+  return {
+    input, output, cacheRead, cacheWrite, totalTokens: input + output + cacheRead + cacheWrite,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
+  };
+}
+
+function usageRecord(usage: ReturnType<typeof usageEntry>): SessionEntry {
+  return {
+    type: "usage", id: "u", parentId: null, timestamp: 1, kind: "cache_warm", provider: "openai",
+    model: "gpt-6.3-astra", usage,
+  } as unknown as SessionEntry;
+}
+
+function assistantRecord(usage: ReturnType<typeof usageEntry>, index = 1): SessionEntry {
+  return {
+    type: "message", id: `m${index}`, parentId: null, timestamp: index,
+    message: {
+      role: "assistant", content: [], api: "openai-responses", model: "gpt-6.3-astra", provider: "openai",
+      stopReason: "stop", timestamp: index, usage,
+    },
+  } as unknown as SessionEntry;
+}
+
+function toolResultRecord(usage: ReturnType<typeof usageEntry>, index = 1): SessionEntry {
+  return {
+    type: "message", id: `t${index}`, parentId: null, timestamp: index,
+    message: {
+      role: "toolResult", content: [], toolCallId: "call", toolName: "bash", isError: false, timestamp: index, usage,
+    },
+  } as unknown as SessionEntry;
+}
+
+function branchSummaryRecord(usage: ReturnType<typeof usageEntry>): SessionEntry {
+  return {
+    type: "branch_summary", id: "b", parentId: null, timestamp: 1, fromId: "x", summary: "sum", usage,
+  } as unknown as SessionEntry;
+}
+
+function compactionRecord(usage: ReturnType<typeof usageEntry>): SessionEntry {
+  return {
+    type: "compaction", id: "c", parentId: null, timestamp: 1, summary: "sum", firstKeptEntryId: "k",
+    tokensBefore: 10, usage,
+  } as unknown as SessionEntry;
+}
+
+function ansiTheme() {
+  const fgCalls: Array<[string, string]> = [];
+  const theme = {
+    fg(color: string, text: string) {
+      fgCalls.push([color, text]);
+      const code = color === "dim" ? 2 : color === "warning" ? 33 : color === "error" ? 31 : 39;
+      return `\x1b[${code}m${text}\x1b[0m`;
+    },
+    bold(text: string) { return `\x1b[1m${text}\x1b[22m`; },
+  } as unknown as Theme;
+  return { theme, fgCalls };
+}
+
+interface FooterState {
+  model: FooterModel | undefined;
+  registryPhysical: FooterModel | undefined;
+  oauth: boolean;
+  entries: SessionEntry[];
+  leafId: string | null;
+  sessionId: string;
+  cwd: string;
+  sessionName: string;
+  branch: string | null;
+  statuses: Map<string, string>;
+  providers: number;
+  usage: ContextUsage | undefined;
+  settings: unknown;
+  theme: Pick<Theme, "fg" | "bold">;
+}
+
+function makeFooter(initial: Partial<FooterState> = {}) {
+  const state: FooterState = {
+    model: { ...footerPhysical }, registryPhysical: { ...footerPhysical }, oauth: false, entries: [], leafId: "leaf-1",
+    sessionId: "session-1", cwd: "/workspace", sessionName: "", branch: null, statuses: new Map(),
+    providers: 1, usage: undefined, settings: {}, theme: plainTheme, ...initial,
+  };
+  let usageCalls = 0;
+  let renderRequests = 0;
+  let branchCallback: (() => void) | undefined;
+  let unsubscribes = 0;
+  let onDisposeCalls = 0;
+  const ctx = {
+    get model() { return state.model; },
+    modelRegistry: {
+      find: (provider: string, id: string) => state.registryPhysical &&
+        state.registryPhysical.provider === provider && state.registryPhysical.id === id ? state.registryPhysical : undefined,
+      isUsingOAuth: () => state.oauth,
+    },
+    sessionManager: {
+      getCwd: () => state.cwd,
+      getSessionId: () => state.sessionId,
+      getLeafId: () => state.leafId,
+      getEntries: () => state.entries,
+      getSessionName: () => state.sessionName,
+    },
+    getContextUsage: () => { usageCalls++; return state.usage; },
+  } as unknown as ExtensionContext;
+  const footerData = {
+    getGitBranch: () => state.branch,
+    getExtensionStatuses: () => state.statuses,
+    getAvailableProviderCount: () => state.providers,
+    onBranchChange: (callback: () => void) => {
+      branchCallback = callback;
+      return () => { unsubscribes++; branchCallback = undefined; };
+    },
+  } as ReadonlyFooterDataProvider;
+  const tui = { requestRender: () => { renderRequests++; } };
+  const component = createPersistentFooter({
+    ctx, tui, theme: state.theme, footerData, getSettings: () => state.settings,
+    onDispose: () => { onDisposeCalls++; },
+  });
+  return {
+    state, component, ctx, footerData, tui,
+    get usageCalls() { return usageCalls; },
+    get renderRequests() { return renderRequests; },
+    get unsubscribes() { return unsubscribes; },
+    get onDisposeCalls() { return onDisposeCalls; },
+    triggerBranchChange() { branchCallback?.(); },
+  };
+}
+
+const plainLines = (lines: readonly string[]) => lines.map(line => stripVTControlCharacters(line));
+
+test("footer Pi formatters match 1.10.0 token and safe home-relative paths", () => {
+  assert.deepEqual(
+    [0, 999, 1000, 1200, 9999, 10000, 182000, 999999, 1000000, 6200000, 9999999, 10000000, 12000000]
+      .map(formatPiTokens),
+    ["0", "999", "1.0k", "1.2k", "10.0k", "10k", "182k", "1000k", "1.0M", "6.2M", "10.0M", "10M", "12M"],
+  );
+  assert.equal(formatCwdForFooter("/workspace/user", "/workspace/user"), "~");
+  assert.equal(formatCwdForFooter("/workspace/user/work", "/workspace/user"), `~${sep}work`);
+  assert.equal(formatCwdForFooter("/workspace/user2/work", "/workspace/user"), "/workspace/user2/work");
+  assert.equal(formatCwdForFooter("/tmp/work", "/workspace/user"), "/tmp/work");
+  assert.equal(formatCwdForFooter("/x", undefined), "/x");
+});
+
+test("persistent footer matches Pi layer 1 indicators, cache stats and upfront context", t => {
+  const previousHome = process.env.HOME;
+  process.env.HOME = "/workspace/example";
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  });
+  const h = makeFooter({
+    cwd: "/workspace/example/worktrees/pi-persistent-demo-121", branch: "demo/persistent-waves", sessionName: "demo-session",
+    oauth: true, usage: { tokens: 500, contextWindow: 1_000_000, percent: 0 },
+    entries: [
+      usageRecord(usageEntry(179300, 27500, 0, 0, 5.05)),
+      toolResultRecord(usageEntry(0, 500, 0, 0, 0)),
+      branchSummaryRecord(usageEntry(0, 0, 0, 0, 0)),
+      compactionRecord(usageEntry(0, 0, 0, 0, 0)),
+      assistantRecord(usageEntry(2700, 0, 96300, 1000, 0.006)),
+    ],
+  });
+  const lines = h.component.render(120);
+  assert.equal(lines.length, 2);
+  const plain = plainLines(lines);
+  assert.equal(plain[0], "~/worktrees/pi-persistent-demo-121 (demo/persistent-waves) • demo-session");
+  assert.match(plain[1], /^↑182k ↓28k R96k W1\.0k CH96\.3% \$5\.056 \(sub\) 0\.0%\/1\.0M \(auto\) +gpt-6\.3-astra • persistent$/);
+  for (const line of lines) assert.ok(visibleWidth(line) <= 120);
+});
+
+test("persistent footer shows the physical display id and restricts subscription markers", () => {
+  const virtualMissing = makeFooter({ model: { ...footerVirtual }, registryPhysical: undefined });
+  const virtualLine = plainLines(virtualMissing.component.render(120))[1];
+  assert.match(virtualLine, /gpt-6\.3-astra • persistent$/);
+  assert.doesNotMatch(virtualLine, /gpt-6\.3-astra-persistent/);
+  const virtualFound = makeFooter({ model: { ...footerVirtual } });
+  assert.match(plainLines(virtualFound.component.render(120))[1], /gpt-6\.3-astra • persistent$/);
+  const allOpenAI = { api: "openai-responses", provider: "custom", id: "gpt-custom", contextWindow: 128000 };
+  const custom = makeFooter({ model: allOpenAI, oauth: true, entries: [usageRecord(usageEntry(0, 0, 0, 0, 1))] });
+  const customLine = plainLines(custom.component.render(120))[1];
+  assert.match(customLine, /\$1\.000(?! \(sub\))/);
+  assert.doesNotMatch(customLine, /\(sub\)/);
+  assert.match(customLine, /gpt-custom • persistent$/);
+  const apiKey = makeFooter({ oauth: false, entries: [usageRecord(usageEntry(0, 0, 0, 0, 5.056))] });
+  assert.match(plainLines(apiKey.component.render(120))[1], /\$5\.056(?! \(sub\))/);
+  const kimi = makeFooter({
+    model: { api: "openai-responses", provider: "kimi-coding", id: "kimi-k2", contextWindow: 128000 }, oauth: false,
+  });
+  assert.match(plainLines(kimi.component.render(120))[1], /\$0\.000 \(sub\)/);
+  const anthropic = makeFooter({
+    model: { api: "openai-responses", provider: "anthropic", id: "claude", contextWindow: 128000 }, oauth: true,
+  });
+  assert.match(plainLines(anthropic.component.render(120))[1], /\$0\.000 \(sub\)/);
+  const multi = makeFooter({
+    providers: 2, model: { ...footerPhysical, contextWindow: 272000 }, usage: { tokens: 0, contextWindow: 272000, percent: 0 },
+  });
+  assert.match(plainLines(multi.component.render(200))[1], /\(openai\) gpt-6\.3-astra • persistent$/);
+  const narrow = plainLines(multi.component.render(45))[1];
+  assert.doesNotMatch(narrow, /\(openai\)/);
+  assert.match(narrow, /gpt-6\.3-astra • persistent$/);
+});
+
+test("persistent footer mirrors Pi context precedence, warning colors and live auto compaction", () => {
+  const { theme } = ansiTheme();
+  const h = makeFooter({
+    theme, model: { ...footerPhysical, contextWindow: 272000 }, settings: { compaction: { enabled: true } },
+    usage: { tokens: 750, contextWindow: 1_000_000, percent: 75 },
+  });
+  const warning = h.component.render(120)[1];
+  assert.match(warning, /\x1b\[33m75\.0%\/1\.0M \(auto\)\x1b\[0m/);
+  assert.match(warning, /\x1b\[2m( +)gpt-6\.3-astra • persistent\x1b\[0m$/);
+  h.state.usage = { tokens: 910, contextWindow: 1_000_000, percent: 91 };
+  h.component.invalidate();
+  assert.match(h.component.render(120)[1], /\x1b\[31m91\.0%\/1\.0M \(auto\)\x1b\[0m/);
+  h.state.settings = { compaction: { enabled: false } };
+  const manual = plainLines(h.component.render(120))[1];
+  assert.match(manual, /91\.0%\/1\.0M /);
+  assert.doesNotMatch(manual, /\(auto\)/);
+  h.state.settings = { compaction: { enabled: true } };
+  h.state.usage = undefined;
+  h.component.invalidate();
+  assert.match(plainLines(h.component.render(120))[1], /0\.0%\/272k \(auto\)/);
+  h.state.usage = { tokens: null, contextWindow: 1_000_000, percent: null };
+  h.component.invalidate();
+  assert.match(plainLines(h.component.render(120))[1], /\?\/1\.0M \(auto\)/);
+  const previous = process.env.PI_EXPERIMENTAL;
+  process.env.PI_EXPERIMENTAL = "1";
+  try {
+    h.component.invalidate();
+    const xp = plainLines(h.component.render(120))[1];
+    assert.match(xp, /• xp +gpt-6\.3-astra • persistent$/);
+  } finally {
+    if (previous === undefined) delete process.env.PI_EXPERIMENTAL;
+    else process.env.PI_EXPERIMENTAL = previous;
+  }
+});
+
+test("persistent footer status line sorts and sanitizes statuses and skips empty values", () => {
+  const h = makeFooter({
+    statuses: new Map([
+      ["zeta", "zeta\tstatus"], ["alpha", "alpha\n\tstatus"], ["mid", "mid \u0007text"],
+      ["empty", ""], ["blank", "   \n\t"],
+    ]),
+  });
+  const lines = plainLines(h.component.render(120));
+  assert.equal(lines.length, 3);
+  assert.equal(lines[2], "alpha status mid text zeta status");
+  h.state.statuses = new Map([["pi-persistent", "Goal active · W1 · 6.4M tokens · 31m 27s"]]);
+  assert.equal(plainLines(h.component.render(120))[2], "Goal active · W1 · 6.4M tokens · 31m 27s");
+  h.state.statuses = new Map([["empty", ""], ["blank", " \n\t "]]);
+  assert.equal(h.component.render(120).length, 2);
+});
+
+test("status bar omits Persistent while the custom footer owns the display", t => {
+  t.mock.method(Date, "now", () => now);
+  const calls: Array<[string, string | undefined]> = [];
+  const ctx = { ui: { setStatus(key: string, value: string | undefined) { calls.push([key, value]); } } } as ExtensionContext;
+  const state = new SessionState();
+  state.setPersistent("manual");
+  updateStatusBar(ctx, state.data, true, true);
+  const goal = state.create({ objective: "audit", config: {} }, now - 3000);
+  goal.tokensUsed = 8;
+  goal.currentWave = 2;
+  updateStatusBar(ctx, state.data, true, true);
+  updateStatusBar(ctx, state.data, false, true);
+  updateStatusBar(ctx, state.data, true, false);
+  state.data.statusBarEnabled = false;
+  updateStatusBar(ctx, state.data, true, true);
+  assert.deepEqual(calls, [
+    ["pi-persistent", undefined],
+    ["pi-persistent", "Goal active · W2 · 8 tokens · 3s"],
+    ["pi-persistent", "Goal active · W2 · 8 tokens · 3s"],
+    ["pi-persistent", "Persistent · Goal active · W2 · 8 tokens · 3s"],
+    ["pi-persistent", undefined],
+  ]);
+});
+
+test("persistent footer caches scans by session leaf count and limits model, and disposes cleanly", () => {
+  const h = makeFooter({
+    entries: [assistantRecord(usageEntry(10, 5, 20, 1, 0.1))],
+    usage: { tokens: 100, contextWindow: 1_000_000, percent: 10 },
+  });
+  h.component.render(120);
+  h.component.render(120);
+  assert.equal(h.usageCalls, 1);
+  h.component.invalidate();
+  h.component.render(120);
+  assert.equal(h.usageCalls, 2);
+  h.state.leafId = "leaf-2";
+  h.component.render(120);
+  assert.equal(h.usageCalls, 3);
+  h.state.entries = [...h.state.entries, usageRecord(usageEntry(1, 1, 0, 0, 0))];
+  h.component.render(120);
+  assert.equal(h.usageCalls, 4);
+  h.state.model = { ...footerPhysical, contextWindow: 500000 };
+  h.component.render(120);
+  assert.equal(h.usageCalls, 5);
+  h.state.sessionId = "session-2";
+  h.component.render(120);
+  assert.equal(h.usageCalls, 6);
+  assert.equal(h.renderRequests, 0);
+  h.triggerBranchChange();
+  assert.equal(h.renderRequests, 1);
+  assert.equal(h.unsubscribes, 0);
+  h.component.dispose();
+  assert.equal(h.unsubscribes, 1);
+  assert.equal(h.onDisposeCalls, 1);
+  h.component.dispose();
+  assert.equal(h.unsubscribes, 1);
+  assert.equal(h.onDisposeCalls, 1);
+  assert.deepEqual(h.component.render(120), []);
+});
+
+test("persistent footer returns no lines for late or throwing contexts", () => {
+  const h = makeFooter();
+  assert.deepEqual(h.component.render(0), []);
+  assert.deepEqual(h.component.render(-5), []);
+  h.component.dispose();
+  assert.deepEqual(h.component.render(80), []);
+  const footerData = {
+    getGitBranch: () => null, getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1,
+    onBranchChange: () => () => undefined,
+  } as ReadonlyFooterDataProvider;
+  const create = (ctx: ExtensionContext) => createPersistentFooter({
+    ctx, tui: { requestRender: () => undefined }, theme: plainTheme, footerData,
+  });
+  const throwingModel = { get model(): never { throw new Error("stale model"); } } as unknown as ExtensionContext;
+  assert.deepEqual(create(throwingModel).render(80), []);
+  const throwingUsage = {
+    model: footerPhysical,
+    modelRegistry: { find: () => undefined, isUsingOAuth: () => false },
+    sessionManager: {
+      getEntries: () => [], getSessionId: () => "s", getLeafId: () => null, getCwd: () => "/w", getSessionName: () => "",
+    },
+    getContextUsage: () => { throw new Error("stale usage"); },
+  } as unknown as ExtensionContext;
+  assert.deepEqual(create(throwingUsage).render(80), []);
+});
+
+test("persistent footer respects terminal width from 1 to 200 with ANSI styles", () => {
+  const { theme } = ansiTheme();
+  const previous = process.env.PI_EXPERIMENTAL;
+  process.env.PI_EXPERIMENTAL = "1";
+  try {
+    const h = makeFooter({
+      theme, oauth: true,
+      cwd: "/workspace/example/a/very/long/path/to/worktree/pi-persistent-demo-121", branch: "feature/long-branch-name",
+      sessionName: "session name", providers: 2,
+      entries: [
+        usageRecord(usageEntry(182000, 28000, 6200000, 96300, 5.056)),
+        assistantRecord(usageEntry(1000, 1000, 96300, 1000, 0.5)),
+      ],
+      usage: { tokens: 910, contextWindow: 1_000_000, percent: 91 },
+      statuses: new Map([["ext", "a long extension status text that needs truncation"]]),
+    });
+    for (const width of [0, -1, -100]) assert.deepEqual(h.component.render(width), []);
+    for (let width = 1; width <= 200; width++) {
+      const lines = h.component.render(width);
+      for (const line of lines) {
+        assert.ok(visibleWidth(line) <= width,
+          `width ${width}: ${JSON.stringify(stripVTControlCharacters(line))} (${visibleWidth(line)})`);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PI_EXPERIMENTAL;
+    else process.env.PI_EXPERIMENTAL = previous;
   }
 });

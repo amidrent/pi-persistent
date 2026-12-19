@@ -5,8 +5,8 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
-  isOwnedVirtual, resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveEffectiveThresholds,
-  resolveVirtualModelLimits, stripJsonComments,
+  isOwnedVirtual, resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveCustomFooterEnabled,
+  resolveEffectiveThresholds, resolveVirtualModelLimits, stripJsonComments,
 } from "../src/state/pi-config.ts";
 
 const id = "gpt-6.3-astra";
@@ -206,6 +206,17 @@ test("agent directories support a bare tilde, home-relative paths and file URLs"
   for (const agentDir of ["~/agent profile", pathToFileURL(dir).href]) {
     assert.deepEqual(resolveVirtualModelLimits("openai", id, { agentDir }), custom);
   }
+});
+
+test("custom footer opt-out disables only an explicit false setting", () => {
+  for (const settings of [undefined, null, true, "settings", [], {}, { piPersistent: true }, { piPersistent: null },
+    { piPersistent: [] }, { piPersistent: {} }, { piPersistent: { customFooter: true } },
+    { piPersistent: { customFooter: 0 } }, { piPersistent: { customFooter: "false" } },
+    { piPersistent: { customFooter: null } }]) {
+    assert.equal(resolveCustomFooterEnabled(settings), true, JSON.stringify(settings));
+  }
+  assert.equal(resolveCustomFooterEnabled({ piPersistent: { customFooter: false } }), false);
+  assert.equal(resolveCustomFooterEnabled({ piPersistent: { customFooter: false, other: 1 }, compaction: {} }), false);
 });
 
 test("auto rotation uses 85% of the compactable window or safely falls back to 75%", () => {

@@ -134,6 +134,10 @@ export function resolveCompactionSettings(settings: unknown, model?: Pick<Model<
   };
 }
 
+export function resolveCustomFooterEnabled(settings: unknown): boolean {
+  return !(isRecord(settings) && isRecord(settings.piPersistent) && settings.piPersistent.customFooter === false);
+}
+
 export function resolveAutoWaveThresholdTokens(contextWindow: number, compaction: CompactionSettings): number {
   const compactAt = contextWindow - compaction.reserveTokens;
   const threshold = compaction.enabled && compactAt > 0 ? compactAt * 0.85 : contextWindow * 0.75;
