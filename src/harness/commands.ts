@@ -82,9 +82,11 @@ async function switchPersistent(loop: LoopHost, ctx: ExtensionContext, enabled: 
   loop.state.setPersistent(enabled ? "manual" : null);
   if (enabled || !isOwnedVirtual(ctx.model)) return;
   const target = resolvePhysicalModel(ctx);
-  if (!target || !await loop.pi.setModel(target)) {
-    ctx.ui.notify("Persistent mode is off. Could not select the physical Astra model.", "warning");
+  let ok = false;
+  if (target) {
+    try { ok = await loop.pi.setModel(target); } catch { ok = false; }
   }
+  if (!ok) ctx.ui.notify("Persistent mode is off. Could not select the physical Astra model.", "warning");
 }
 
 async function persistCommand(loop: LoopHost, args: string, ctx: ExtensionContext) {
@@ -277,9 +279,12 @@ export function registerCommands(loop: LoopHost): void {
   });
   pi.on("model_select", (event, ctx) => {
     loop.warnOverrideMismatch(ctx, event.model);
-    loop.refreshStatusBar(ctx, event.model);
-    if (!isOwnedVirtual(event.model)) return;
+    if (!isOwnedVirtual(event.model)) {
+      loop.refreshStatusBar(ctx, event.model);
+      return;
+    }
     loop.state.setPersistent("manual");
     loop.persist(ctx);
+    if (ctx.model !== event.model) loop.refreshStatusBar(ctx, event.model);
   });
 }

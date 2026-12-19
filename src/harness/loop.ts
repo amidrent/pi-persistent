@@ -10,7 +10,9 @@ import {
   CONTRACT_ANCHOR_TYPE, EVENT_TYPE, isRecord, STATE_TYPE, WAVE_SOURCE, type BudgetReason, type GoalEventKind,
   type GoalState, type PersistedContractAnchor, type ToolActivityEntry,
 } from "../types.ts";
-import { resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveEffectiveThresholds } from "../state/pi-config.ts";
+import {
+  resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveCustomFooterEnabled, resolveEffectiveThresholds,
+} from "../state/pi-config.ts";
 import { activeWallSec, effectiveVerifyDeadlineMs, hardLimit, remainingWallMs, restoreContractAnchor, SessionState } from "../state/store.ts";
 import { anchorDigest } from "../model-layer/controls.ts";
 import { syncVirtualModelsFromRegistry } from "../model-layer/virtual-models.ts";
@@ -20,7 +22,7 @@ import { VerificationInterrupted } from "../verify/deliverables.ts";
 import { computeWorkspaceFingerprint, type Fingerprint } from "../verify/fingerprint.ts";
 import { normalizeVisibleText, turnDigest } from "../verify/normalize.ts";
 import { runVerification, type VerificationResult } from "../verify/runner.ts";
-import { formatOverrideWarning, updateStatusBar } from "../ui/render.ts";
+import { createPersistentFooter, formatOverrideWarning, updateStatusBar } from "../ui/render.ts";
 import { applyFlags } from "./commands.ts";
 import type { LoopHost, PendingCreate, PursuitKind } from "./host.ts";
 import { branchBeforeLatestCompaction, collectToolActivity } from "./invariants.ts";
@@ -402,6 +404,9 @@ export class GoalLoop implements LoopHost {
   private lastPayloadBytes: number | null = null;
   private warnedPayloadWindowKey: string | null = null;
   private payloadRecoveryPending: (GoalStart & { wave: number }) | null = null;
+  private customFooterToken: symbol | null = null;
+  private unmountingFooter = false;
+  private footerSuperseded = false;
 
   constructor(readonly pi: ExtensionAPI) {}
 
@@ -546,10 +551,56 @@ export class GoalLoop implements LoopHost {
     return goal?.status === "active" && !this.isDeferredGoal(goal) && this.runOwner !== "unrelated";
   }
 
+  private effectivePersistentActive(ctx: Ctx, model: Model<Api> | undefined): boolean {
+    const { persistent, goal } = this.state;
+    if (persistent.enabled !== true) return false;
+    if (persistent.origin === "goal" && (this.isDeferredGoal(goal) || this.isolatedWireGoalId === goal?.id)) return false;
+    return resolveRoute({ model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" }, this.wire.allOpenAI) !== undefined;
+  }
+
+  private shouldMountCustomFooter(ctx: Ctx, model: Model<Api> | undefined): boolean {
+    return ctx.mode === "tui" && typeof ctx.ui.setFooter === "function" &&
+      resolveCustomFooterEnabled(this.pi.getSettings?.()) && this.effectivePersistentActive(ctx, model) &&
+      !this.footerSuperseded;
+  }
+
+  private onFooterDispose(token: symbol, ctx: Ctx): void {
+    if (this.customFooterToken !== token) return;
+    this.customFooterToken = null;
+    if (!this.unmountingFooter) {
+      this.footerSuperseded = true;
+      try { this.refreshStatusBar(ctx); } catch { /* The runtime may already be replaced. */ }
+    }
+  }
+
   refreshStatusBar(ctx: Ctx, model: Model<Api> | undefined = ctx.model): void {
     const routeCtx = { model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" as const };
     const wireEligible = resolveRoute(routeCtx, this.wire.allOpenAI) !== undefined;
-    updateStatusBar(ctx, this.state.data, wireEligible);
+    const shouldMount = this.shouldMountCustomFooter(ctx, model);
+    if (shouldMount && this.customFooterToken === null) {
+      const token = Symbol("pi-persistent-footer");
+      let mounted = false;
+      try {
+        ctx.ui.setFooter((tui, theme, footerData) => {
+          const component = createPersistentFooter({
+            ctx, tui, theme, footerData,
+            getSettings: () => this.pi.getSettings?.(),
+            onDispose: () => this.onFooterDispose(token, ctx),
+          });
+          mounted = true;
+          this.customFooterToken = token;
+          return component;
+        });
+      } catch {
+        if (this.customFooterToken === token) this.customFooterToken = null;
+      }
+      if (!mounted && this.customFooterToken === token) this.customFooterToken = null;
+    } else if (!shouldMount && this.customFooterToken !== null) {
+      this.customFooterToken = null;
+      this.unmountingFooter = true;
+      try { ctx.ui.setFooter?.(undefined); } catch {} finally { this.unmountingFooter = false; }
+    }
+    updateStatusBar(ctx, this.state.data, wireEligible, this.customFooterToken !== null);
   }
 
   private sync(ctx: Ctx): void {
@@ -735,6 +786,7 @@ export class GoalLoop implements LoopHost {
     this.lastStatus = null;
     this.fallbackRetriedTurnSeqs.clear();
     if (reason !== "tree") {
+      this.footerSuperseded = false;
       this.warnedOverrideSignature = null;
       applyFlags(this, ctx, restored);
     }
@@ -1418,7 +1470,9 @@ export class GoalLoop implements LoopHost {
         this.scheduleRetry(ctx, goal, idle);
       }
     } finally {
+      const hadIsolated = this.isolatedWireGoalId !== null;
       this.resetRun();
+      if (hadIsolated) this.refreshStatusBar(ctx);
     }
   }
 
@@ -1446,6 +1500,8 @@ export class GoalLoop implements LoopHost {
       }
       this.warnedOverrideSignature = null;
       this.resetSession();
+      this.customFooterToken = null;
+      this.footerSuperseded = false;
       this.unsubscribe?.();
       this.unsubscribe = undefined;
     });

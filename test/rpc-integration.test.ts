@@ -702,6 +702,16 @@ test("installed Pi RPC package loads cleanly, exposes both virtual models and di
   rpc.checkClean();
 });
 
+test("Pi RPC /persist on emits pi-persistent setStatus retaining Persistent", async t => {
+  const rpc = await fixture(t);
+  await rpc.command("/persist on");
+  const updates = rpc.events.filter(event => event.type === "extension_ui_request" && event.method === "setStatus" &&
+    event.statusKey === "pi-persistent");
+  assert.ok(updates.length > 0, JSON.stringify(rpc.events.slice(-12)));
+  assert.ok(updates.some(event => event.statusText === "Persistent"), JSON.stringify(updates));
+  rpc.checkClean();
+});
+
 test("Pi RPC sends a single experimental replacement on HTTP 400 and keeps continuations in one settlement", async t => {
   const rpc = await fixture(t);
   await rpc.command("/persist on");

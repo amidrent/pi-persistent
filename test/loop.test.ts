@@ -9,7 +9,8 @@ import { setImmediate as nextTick, setTimeout as delay } from "node:timers/promi
 import { Agent, type AgentMessage, type AgentToolResult, type BeforeToolCallResult } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, type AssistantMessageEventStream, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import type {
-  BoundaryResult, ContextEvent, ExtensionAPI, ExtensionContext, ExtensionVirtualModel, SessionBoundaryDraft, SessionManager,
+  BoundaryResult, ContextEvent, ExtensionAPI, ExtensionContext, ExtensionVirtualModel, ReadonlyFooterDataProvider,
+  SessionBoundaryDraft, SessionManager, Theme,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createExecutableShim } from "./exec-shim.ts";
@@ -52,6 +53,7 @@ type Tool = {
 };
 type TurnOptions = { tools?: number | AgentMessage[]; entries?: SessionBoundaryDraft[]; status?: number; noRequest?: boolean; payload?: unknown };
 type Message = { customType: string; content: string; details: { kind: string; goalId: string; generation: number } };
+type FooterFactory = NonNullable<Parameters<ExtensionContext["ui"]["setFooter"]>[0]>;
 
 class Host {
   readonly handlers = new Map<string, Handler>();
@@ -61,6 +63,30 @@ class Host {
   readonly sent: { message: Message; triggerTurn: boolean }[] = [];
   readonly notices: string[] = [];
   readonly statuses: Array<[string, string | undefined]> = [];
+  readonly footerCalls: Array<"mount" | "unmount"> = [];
+  footerFactory?: FooterFactory;
+  footerComponent?: ReturnType<FooterFactory>;
+  footerBranchListeners = new Set<() => void>();
+  footerBranch: string | null = null;
+  footerStatuses = new Map<string, string>();
+  footerProviderCount = 1;
+  footerRenderRequests = 0;
+  failFooterOnBranch = false;
+  readonly footerTheme = {
+    fg: (_color: string, value: string) => value,
+    bold: (value: string) => value,
+  } as unknown as Theme;
+  readonly footerTui = { requestRender: () => { this.footerRenderRequests++; } };
+  readonly footerDataProvider = {
+    getGitBranch: () => this.footerBranch,
+    getExtensionStatuses: () => this.footerStatuses,
+    getAvailableProviderCount: () => this.footerProviderCount,
+    onBranchChange: (callback: () => void) => {
+      if (this.failFooterOnBranch) throw new Error("footer branch subscription failed");
+      this.footerBranchListeners.add(callback);
+      return () => { this.footerBranchListeners.delete(callback); };
+    },
+  } as ReadonlyFooterDataProvider;
   readonly ctx: ExtensionContext;
   readonly loop: GoalLoop;
   readonly cwd: string;
@@ -129,7 +155,10 @@ class Host {
       isIdle: () => this.idle, abort: () => { this.aborted++; }, hasPendingMessages: () => this.pending,
       waitForIdle: async () => {},
       getContextUsage: () => this.usage,
-      sessionManager: { getBranch: () => this.branch, getSessionId: () => "loop" },
+      sessionManager: {
+        getBranch: () => this.branch, getSessionId: () => "loop", getCwd: () => this.cwd, getEntries: () => [],
+        getLeafId: () => null, getSessionName: () => "",
+      },
       ui: {
         setStatus: (key: string, value: string | undefined) => this.statuses.push([key, value]),
         notify: (message: string) => this.notices.push(message),
@@ -137,6 +166,17 @@ class Host {
         onTerminalInput: (handler: Host["terminal"]) => {
           this.terminal = handler;
           return () => { this.terminal = undefined; };
+        },
+        setFooter: (factory?: unknown) => {
+          this.footerCalls.push(factory ? "mount" : "unmount");
+          if (this.footerComponent?.dispose) this.footerComponent.dispose();
+          this.footerComponent = undefined;
+          this.footerFactory = undefined;
+          if (!factory) return;
+          const created = (factory as FooterFactory)(
+            this.footerTui as unknown as Parameters<FooterFactory>[0], this.footerTheme, this.footerDataProvider);
+          this.footerFactory = factory as FooterFactory;
+          this.footerComponent = created;
         },
       },
     } as unknown as ExtensionContext;
@@ -518,6 +558,8 @@ test("replacement aborts pending or streaming A once; B waits for idle and remai
 test("statusbar off and on immediately clear and restore the active goal in Pi", async t => {
   const h = new Host(t, "tui");
   await h.command("--persistent work");
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  assert.ok(h.footerComponent);
   const count = h.statuses.length;
   await h.command("statusbar off");
   assert.deepEqual(h.statuses.slice(count), [["pi-persistent", undefined]]);
@@ -525,7 +567,7 @@ test("statusbar off and on immediately clear and restore the active goal in Pi",
   assert.equal(h.statuses.length, count + 2);
   const [key, value] = h.statuses.at(-1)!;
   assert.equal(key, "pi-persistent");
-  assert.match(value!, /^Persistent · Goal active · W1 · 0 tokens · \d+s$/);
+  assert.match(value!, /^Goal active · W1 · 0 tokens · \d+s$/);
 });
 
 test("tool creation is explicit and cannot replace a contract, prose completion waits for settlement", async t => {
@@ -4066,4 +4108,218 @@ test("plan limits, SSE permanent errors and ordinary numbers block immediately",
     assert.equal(h.state.backoffTimer, undefined, `${status}: ${message}`);
     assert.match(goal.blocker!, /^Provider error: /);
   }
+});
+
+const virtualAstra = { ...model, api: "pi-virtual", id: `${model.id}-persistent`, provider: "openai" } as unknown as Model<Api>;
+
+test("custom footer mounts once with no flicker when selecting the owned virtual model", t => {
+  const h = new Host(t, "tui");
+  h.ctx.model = virtualAstra;
+  const before = h.statuses.length;
+  h.fire("model_select", { model: virtualAstra });
+  assert.equal(h.state.persistent.enabled, true);
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  assert.deepEqual(h.statuses.slice(before), [["pi-persistent", undefined]]);
+  const lagging = new Host(t, "tui");
+  const beforeLagging = lagging.statuses.length;
+  lagging.fire("model_select", { model: virtualAstra });
+  assert.equal(lagging.state.persistent.enabled, true);
+  assert.deepEqual(lagging.footerCalls, ["mount"]);
+  assert.ok(lagging.statuses.slice(beforeLagging).every(([, value]) => value === undefined));
+});
+
+test("custom footer mounts on TUI persistent activation and unmounts on /persist off", async t => {
+  const h = new Host(t, "tui");
+  await h.command("on", "persist");
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  assert.ok(h.footerComponent);
+  assert.equal(h.statuses.at(-1)?.[1], undefined);
+  await h.command("off", "persist");
+  assert.deepEqual(h.footerCalls, ["mount", "unmount"]);
+  assert.equal(h.footerComponent, undefined);
+  assert.equal(h.statuses.at(-1)?.[1], undefined);
+  const failures = [
+    ["missing target", (host: Host) => { host.ctx.modelRegistry.find = () => undefined; }],
+    ["false setModel", (host: Host) => { host.loop.pi.setModel = async () => false; }],
+    ["rejected setModel", (host: Host) => { host.loop.pi.setModel = async () => { throw new Error("model unavailable"); }; }],
+  ] as const;
+  for (const [label, configure] of failures) {
+    const f = new Host(t, "tui");
+    f.ctx.model = virtualAstra;
+    await f.command("on", "persist");
+    assert.deepEqual(f.footerCalls, ["mount"], label);
+    configure(f);
+    await f.command("off", "persist");
+    assert.deepEqual(f.footerCalls, ["mount", "unmount"], label);
+    assert.equal(f.footerComponent, undefined, label);
+    assert.equal(f.state.persistent.enabled, false, label);
+    assert.ok(f.notices.some(note => /Could not select the physical Astra model/.test(note)), label);
+  }
+});
+
+test("custom footer unmounts on wire-ineligible model switch", async t => {
+  const h = new Host(t, "tui");
+  await h.command("on", "persist");
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  const other = { ...model, id: "deepseek-v4.1-flash", provider: "opencode-go" } as unknown as Model<Api>;
+  h.ctx.model = other;
+  h.fire("model_select", { model: other });
+  assert.deepEqual(h.footerCalls, ["mount", "unmount"]);
+  assert.equal(h.footerComponent, undefined);
+  assert.equal(h.statuses.at(-1)?.[1], "Persistent (inactive)");
+  h.ctx.model = model;
+  h.fire("model_select", { model });
+  assert.deepEqual(h.footerCalls, ["mount", "unmount", "mount"]);
+  assert.equal(h.statuses.at(-1)?.[1], undefined);
+
+  const all = new Host(t, "tui");
+  all.flags.set("persistent-all-openai", true);
+  all.fire("session_start", { reason: "startup" });
+  await all.command("on", "persist");
+  assert.deepEqual(all.footerCalls, ["mount"]);
+  const sibling = { ...model, id: "gpt-6.3-astra-mini" } as unknown as Model<Api>;
+  all.ctx.model = sibling;
+  all.fire("model_select", { model: sibling });
+  assert.deepEqual(all.footerCalls, ["mount"]);
+  assert.ok(all.footerComponent);
+  assert.match(all.footerComponent!.render(120).join("\n"), /gpt-6\.3-astra-mini • persistent/);
+  const nonResponses = { ...model, api: "anthropic-messages", id: "claude", provider: "anthropic" } as unknown as Model<Api>;
+  all.ctx.model = nonResponses;
+  all.fire("model_select", { model: nonResponses });
+  assert.deepEqual(all.footerCalls, ["mount", "unmount"]);
+  assert.equal(all.statuses.at(-1)?.[1], "Persistent (inactive)");
+});
+
+test("custom footer opt-out skips mounting and dynamically unmounts an owned footer", async t => {
+  const disabled = new Host(t, "tui");
+  disabled.settings = { piPersistent: { customFooter: false } };
+  await disabled.command("on", "persist");
+  assert.deepEqual(disabled.footerCalls, []);
+  assert.equal(disabled.footerComponent, undefined);
+  assert.equal(disabled.statuses.at(-1)?.[1], "Persistent");
+  disabled.ctx.model = virtualAstra;
+  disabled.fire("model_select", { model: virtualAstra });
+  assert.deepEqual(disabled.footerCalls, []);
+  disabled.fire("session_start", { reason: "resume" });
+  assert.deepEqual(disabled.footerCalls, []);
+  await disabled.command("off", "persist");
+  assert.deepEqual(disabled.footerCalls, []);
+
+  const live = new Host(t, "tui");
+  await live.command("on", "persist");
+  assert.deepEqual(live.footerCalls, ["mount"]);
+  live.settings = { piPersistent: { customFooter: false } };
+  await live.command("statusbar on");
+  assert.deepEqual(live.footerCalls, ["mount", "unmount"]);
+  assert.equal(live.footerComponent, undefined);
+  assert.equal(live.statuses.at(-1)?.[1], "Persistent");
+  await live.command("statusbar on");
+  assert.deepEqual(live.footerCalls, ["mount", "unmount"]);
+});
+
+test("custom footer yields to a later third-party footer and reloads cleanly", async t => {
+  const h = new Host(t, "tui");
+  await h.command("on", "persist");
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  assert.ok(h.footerComponent);
+  const external = { render: () => [], invalidate: () => undefined, dispose: () => undefined };
+  h.ctx.ui.setFooter((_tui, _theme, _footerData) => external);
+  assert.deepEqual(h.footerCalls, ["mount", "mount"]);
+  assert.equal(h.footerComponent, external);
+  assert.equal(h.statuses.at(-1)?.[1], "Persistent");
+  await h.command("statusbar on");
+  assert.deepEqual(h.footerCalls, ["mount", "mount"]);
+  h.fire("session_tree");
+  assert.deepEqual(h.footerCalls, ["mount", "mount"]);
+  const beforeOff = h.footerCalls.length;
+  await h.command("off", "persist");
+  assert.equal(h.footerCalls.length, beforeOff);
+  assert.equal(h.footerComponent, external);
+  assert.equal(h.statuses.at(-1)?.[1], undefined);
+
+  const r = new Host(t, "tui");
+  await r.command("on", "persist");
+  assert.deepEqual(r.footerCalls, ["mount"]);
+  const first = r.footerComponent!;
+  first.dispose?.();
+  r.footerComponent = undefined;
+  r.footerFactory = undefined;
+  assert.equal(r.statuses.at(-1)?.[1], "Persistent");
+  r.fire("session_shutdown");
+  r.fire("session_start", { reason: "reload" });
+  assert.deepEqual(r.footerCalls, ["mount", "mount"]);
+  assert.ok(r.footerComponent && r.footerComponent !== first);
+  assert.equal(r.statuses.at(-1)?.[1], undefined);
+});
+
+test("custom footer mount rollback avoids phantom ownership on throwing hosts", async t => {
+  const h = new Host(t, "tui");
+  h.footerComponent = {
+    render: () => [], invalidate: () => undefined, dispose: () => { throw new Error("old dispose failed"); },
+  };
+  await h.command("on", "persist");
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  assert.equal(h.statuses.at(-1)?.[1], "Persistent");
+  await h.command("off", "persist");
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  assert.equal(h.statuses.at(-1)?.[1], undefined);
+
+  const factoryFailure = new Host(t, "tui");
+  factoryFailure.failFooterOnBranch = true;
+  await factoryFailure.command("on", "persist");
+  assert.deepEqual(factoryFailure.footerCalls, ["mount"]);
+  assert.equal(factoryFailure.statuses.at(-1)?.[1], "Persistent");
+  await factoryFailure.command("off", "persist");
+  assert.deepEqual(factoryFailure.footerCalls, ["mount"]);
+
+  const noop = new Host(t, "tui");
+  noop.ctx.ui.setFooter = ((factory?: unknown) => {
+    noop.footerCalls.push(factory ? "mount" : "unmount");
+  }) as ExtensionContext["ui"]["setFooter"];
+  await noop.command("on", "persist");
+  assert.deepEqual(noop.footerCalls, ["mount"]);
+  assert.equal(noop.statuses.at(-1)?.[1], "Persistent");
+  await noop.command("off", "persist");
+  assert.deepEqual(noop.footerCalls, ["mount"]);
+
+  for (const mode of ["rpc", "print", "json"] as const) {
+    const isolated = new Host(t, mode);
+    await isolated.command("on", "persist");
+    assert.deepEqual(isolated.footerCalls, [], mode);
+    assert.equal(isolated.statuses.at(-1)?.[1], "Persistent", mode);
+    await isolated.command("off", "persist");
+    assert.deepEqual(isolated.footerCalls, [], mode);
+  }
+});
+
+test("custom footer follows /tree branch state and suppresses deferred goal persistent until settled", async t => {
+  const h = new Host(t, "tui");
+  await h.command("on", "persist");
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  const persisted = h.state.snapshot();
+  h.branch = [];
+  h.fire("session_tree");
+  assert.deepEqual(h.footerCalls, ["mount", "unmount"]);
+  assert.equal(h.footerComponent, undefined);
+  assert.equal(h.statuses.at(-1)?.[1], undefined);
+  h.branch = [{ type: "custom", customType: STATE_TYPE, data: persisted }];
+  h.fire("session_tree");
+  assert.deepEqual(h.footerCalls, ["mount", "unmount", "mount"]);
+  assert.ok(h.footerComponent);
+  assert.equal(h.statuses.at(-1)?.[1], undefined);
+
+  const goal = new Host(t, "tui");
+  await goal.command("--persistent work");
+  assert.deepEqual(goal.footerCalls, ["mount"]);
+  await goal.command("pause");
+  assert.deepEqual(goal.footerCalls, ["mount"]);
+  goal.idle = false;
+  await goal.command("resume");
+  assert.deepEqual(goal.footerCalls, ["mount", "unmount"]);
+  await goal.command("pause");
+  assert.deepEqual(goal.footerCalls, ["mount", "unmount"]);
+  goal.idle = true;
+  goal.fire("agent_settled", { aborted: true });
+  assert.deepEqual(goal.footerCalls, ["mount", "unmount", "mount"]);
+  assert.ok(goal.footerComponent);
 });
