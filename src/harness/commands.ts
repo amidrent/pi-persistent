@@ -7,7 +7,7 @@ import { computeWorkspaceFingerprint } from "../verify/fingerprint.ts";
 import { resolveRoute } from "../model-layer/wire.ts";
 import { isOwnedVirtual, resolvePhysicalModel } from "../model-layer/virtual-models.ts";
 import { resolveEffectiveThresholds } from "../state/pi-config.ts";
-import { describeGoal, formatThresholdHud } from "../ui/render.ts";
+import { describeGoal, formatDuration, formatThresholdHud } from "../ui/render.ts";
 import type { LoopHost } from "./host.ts";
 import { mechanical } from "./prompts.ts";
 
@@ -46,7 +46,7 @@ function describePersistent(loop: LoopHost, ctx: ExtensionContext): string {
   return [
     `Persistent ${p.enabled ? "on" : "off"} (${p.origin ?? "unlinked"}) · ${name}`,
     `Wire ${p.wireMode} · ${name === "sk-api" ? mode : name === "non-astra" ? "passthrough" : "disabled"}`,
-    `Deadline ${p.deadlineSec}s · ${remaining}s remaining`,
+    `Deadline ${formatDuration(p.deadlineSec)} · ${formatDuration(remaining)} remaining`,
     `Ledger ${ledger.baseline ?? "unpinned"} · ${ledger.updates.length} updates`,
     formatThresholdHud(thresholds(loop, ctx), loop.state.goal),
   ].join("\n");

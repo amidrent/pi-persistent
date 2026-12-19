@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionContext, MessageRenderer, Theme } from "@ea
 import { SessionState } from "../src/state/store.ts";
 import { EVENT_TYPE } from "../src/types.ts";
 import { resolveEffectiveThresholds } from "../src/state/pi-config.ts";
-import { describeGoal, formatOverrideWarning, formatThresholdHud, registerRenderer, updateStatusBar } from "../src/ui/render.ts";
+import { describeGoal, formatDuration, formatOverrideWarning, formatThresholdHud, registerRenderer, updateStatusBar } from "../src/ui/render.ts";
 
 const now = Date.UTC(2026, 0, 1);
 const objective = "\x1b[31mInspect\x1b[0m\tfiles\x07";
@@ -18,7 +18,7 @@ test("goal status reports idle, capped, unlimited and manual waves with clean te
   Object.assign(goal, { turnsInWave: 1, totalTurns: 3, currentWave: 2, tokensUsed: 45 });
   assert.equal(describeGoal(state.data), [
     "Goal active · Inspect files",
-    "Wave 2/4 · 1 turn here · 3 total · 45/200 tokens · 7/90s",
+    "Wave 2/4 · 1 turn here · 3 total · 45/200 tokens · 7s/1m 30s",
     "Status bar on",
   ].join("\n"));
   goal.maxWaves = 0;
@@ -112,6 +112,36 @@ test("the status bar clears idle or hidden text and combines mode, wave and usag
     ["pi-persistent", "Persistent · Goal active · W2 · 8 tokens · 3s"],
     ["pi-persistent", "Persistent (inactive) · Goal active · W2 · 8 tokens · 3s"],
     ["pi-persistent", undefined],
+  ]);
+});
+
+test("compact token and duration formatting keeps long goals readable in status bar, status and banners", t => {
+  t.mock.method(Date, "now", () => now);
+  assert.deepEqual(
+    [0, 3, 59, 60, 65, 90, 1887, 3599, 3600, 3605, 3900, 7200, 86400, -5, Number.NaN].map(formatDuration),
+    ["0s", "3s", "59s", "1m", "1m 05s", "1m 30s", "31m 27s", "59m 59s", "1h", "1h 5s", "1h 05m", "2h", "24h", "0s", "0s"],
+  );
+  const calls: Array<[string, string | undefined]> = [];
+  const ctx = { ui: { setStatus(key: string, value: string | undefined) { calls.push([key, value]); } } } as ExtensionContext;
+  const state = new SessionState();
+  state.setPersistent("manual");
+  const goal = state.create({ objective: "long run", config: {} }, now - 1887_000);
+  goal.tokensUsed = 7_212_006;
+  updateStatusBar(ctx, state.data);
+  assert.equal(calls.at(-1)?.[1], "Persistent · Goal active · W1 · 7.2M tokens · 31m 27s");
+  assert.match(describeGoal(state.data), /Wave 1\/10 · 0 turns here · 0 total · 7\.2M tokens · 31m 27s/);
+  goal.tokensUsed = 19_587;
+  goal.tokenBudget = 100_000;
+  goal.wallBudgetSec = 7200;
+  updateStatusBar(ctx, state.data);
+  assert.equal(calls.at(-1)?.[1], "Persistent · Goal active · W1 · 19.6K/100K tokens · 31m 27s/2h");
+  goal.tokensUsed = 999_950;
+  goal.tokenBudget = null;
+  updateStatusBar(ctx, state.data);
+  assert.equal(calls.at(-1)?.[1], "Persistent · Goal active · W1 · 1M tokens · 31m 27s/2h");
+  const renderer = captureRenderer();
+  assert.deepEqual(render(renderer, { ...details, tokens: 7_212_006 }, false), [
+    "Goal wave rotated  W2 · 1 turn · 7.2M tokens",
   ]);
 });
 

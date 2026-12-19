@@ -13,17 +13,31 @@ function turns(count: number): string {
   return `${count} ${count === 1 ? "turn" : "turns"}`;
 }
 
+export function formatDuration(seconds: number): string {
+  const total = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  if (total < 60) return `${total}s`;
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    if (mins > 0) return `${hours}h ${String(mins).padStart(2, "0")}m`;
+    return secs > 0 ? `${hours}h ${secs}s` : `${hours}h`;
+  }
+  return secs > 0 ? `${mins}m ${String(secs).padStart(2, "0")}s` : `${mins}m`;
+}
+
 function usage(g: GoalState): string {
-  const tokens = g.tokenBudget ? `${g.tokensUsed}/${g.tokenBudget}` : String(g.tokensUsed);
-  const seconds = activeWallSec(g);
-  const time = g.wallBudgetSec ? `${seconds}/${g.wallBudgetSec}s` : `${seconds}s`;
-  return `${tokens} tokens · ${time}`;
+  const used = tokens(g.tokensUsed);
+  const tok = g.tokenBudget ? `${used}/${tokens(g.tokenBudget)}` : used;
+  const elapsed = formatDuration(activeWallSec(g));
+  const time = g.wallBudgetSec ? `${elapsed}/${formatDuration(g.wallBudgetSec)}` : elapsed;
+  return `${tok} tokens · ${time}`;
 }
 
 function tokens(n: number | null): string {
   if (n === null) return "unknown";
   if (n < 1000) return String(n);
-  const millions = n >= 1_000_000;
+  const millions = n >= 999_950;
   return `${Number((n / (millions ? 1_000_000 : 1000)).toFixed(1))}${millions ? "M" : "K"}`;
 }
 
@@ -123,7 +137,7 @@ export function registerRenderer(pi: ExtensionAPI): void {
     if (!usableDetails(details)) return undefined;
     const heading = theme.fg("customMessageLabel", theme.bold("Goal"));
     const status = readable(details.kind.replaceAll("_", " "));
-    const stats = `W${details.wave} · ${turns(details.turns)} · ${details.tokens} tokens`;
+    const stats = `W${details.wave} · ${turns(details.turns)} · ${tokens(details.tokens)} tokens`;
     const lines = [`${heading} ${theme.fg("customMessageText", status)}  ${theme.fg("dim", stats)}`];
     if (expanded) {
       for (const text of new Set([details.objective, details.verify, details.blocker])) {
