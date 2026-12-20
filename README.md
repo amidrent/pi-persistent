@@ -101,16 +101,22 @@ Developer instructions are added at stable positions on the wire. A renewal or d
 
 The wire value `disabled` is intentional. The 1.0 release recorded HTTP 200 responses and 97.0%–99.5% consecutive-turn prompt cache hits in authenticated Astra sessions. Those measurements are not a guarantee for a different session or release. The 1.1 tests check the exact serialized prefix with Pi's WebSocket comparator, not a hosted provider's cache-hit rate.
 
-## Benchmark (`Codex Persistent` vs `Pi Persistent`)
+## Benchmark (Terminal-Bench 4.1 CPU, 10 Tasks × 4 Harnesses)
 
-On a 3-task head-to-head coding & verification benchmark (`GPT-6.3 Astra`, identical repos & immutable test suites), both harnesses achieved **3/3 PASS**:
+Evaluated via **Harbor `0.30.0`** on 10 official `terminal-bench/terminal-bench-cpu-only` tasks spanning `3h–24h` expert difficulty (Databases, Security, Systems, ML/Inference, Media/Music, Physics/C++, Hardware/RTL, Rust, ML/Evaluation; 40 verified trials, `n=1` pass@1 per cell):
 
-| Harness | Pass | Total Wall Time | LLM Requests | Tool Calls | Total Tokens | Normalized Cost |
-| --- | :---: | ---: | ---: | ---: | ---: | ---: |
-| Codex CLI Persistent (`v0.178.0`) | 3/3 | 448.7 s | 35 | 32 | 938,327 | $1.4893 |
-| **Pi Persistent (`v1.0.0`)** | **3/3** | **166.4 s** (`2.70×` faster) | **17** | **32** | **172,151** (`5.45×` fewer) | **$0.5404** (`−63.7%`) |
+| Harness & Model | Resolved | Total Wall | Input Tokens | Cache Hit | Output Tokens | List-Price Equiv. | Failed Tasks |
+| --- | :---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **Pi Persistent (`v1.2.2`) · `gpt-6.3-astra-persistent`** | **10/10 (100%)** | 182.6 m | **25.48 M** | 97.0% | 345.0 K | **$29.73** | — |
+| Pi Vanilla (`v1.10.0`) · `gpt-6.3-astra` (`high`) | 9/10 (90%) | **127.5 m** | **16.53 M** | 97.0% | **208.6 K** | **$18.72** | `batched-eval-parity` |
+| Antigravity CLI (`v1.6.1`) · `gemini-4-neon` (`xhigh`) | 9/10 (90%) | 189.0 m | 40.72 M | 94.3% | 1,348.7 K | $32.99 | `ks-solver-cpp` |
+| Codex CLI (`v0.178.0`) · `gpt-6.3-astra` (`persistent`) | 8/10 (80%) | 195.7 m | 51.73 M | **98.1%** | 430.1 K | $45.29 | `wal-recovery-ordering`, `batched-eval-parity` |
 
-See [docs/BENCHMARK.md](docs/BENCHMARK.md) for per-task breakdowns, cache-hit analysis, and scope limits (single-wave tasks; long-horizon compaction runs remain separate).
+- **Same model & protocol (`Pi Persistent` vs `Codex Persistent` on `gpt-6.3-astra`):** `10/10` vs `8/10`, **−34.4% lower list-price cost** (`$29.73` vs `$45.29`, cheaper on every single task), **2.03× fewer input tokens** (`25.48M` vs `51.73M`), and `7%` faster overall.
+- **Persistent vs Vanilla on Pi (`10/10` vs `9/10`):** `Pi Persistent` was the only harness to solve all 10 tasks, including the 24-hour `batched-eval-parity` task where both `Pi Vanilla` and `Codex` missed a hidden oracle parity case. `Pi Vanilla (high)` was `30%` faster and `37%` cheaper across the 9 tasks it solved — use `high` for routine tasks and persistent mode for hard/high-stakes work.
+- **Scope note:** Peak Pi context reached `149.5K` tokens (`0` compactions below `600K`), so this suite measures Layer 1 persistent reasoning depth and harness efficiency rather than `>600K` compaction/wave rotation.
+
+See [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full 10×4 per-task matrix, 40-trial telemetry, failure root causes, 3-task cross-model pilot (`DeepSeek v4.1 Flash` Layer 2 `/goal` and `Gemini Helium`), and exact methodology.
 
 ## Goals
 
