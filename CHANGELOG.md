@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.2.2 — 2026-12-20
 
+- Embed a recorded terminal demo and static flow diagram in `README.md` showing HTTP 413 wave recovery.
 - Format status bar, goal status and banners with compact tokens and human-readable durations.
 - Mount a Codex-style footer in interactive TUI sessions while persistent reasoning is active on a wire-eligible model, restoring Pi's built-in footer on deactivation, model switches, third-party replacement and reload. Preserve Pi 1.10 indicators, cache session scans and allow opting out with `"piPersistent": { "customFooter": false }` in `settings.json`.
 
