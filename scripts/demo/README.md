@@ -51,9 +51,11 @@ First run: `opencode-go/deepseek-v4.1-flash`. Enter `!npm test`, then `/goal --v
 
 ## Source and offline edit
 
-Pi ran in a 68-column × 16-row pseudo-terminal, in fullscreen mode with the dark theme. We replayed the output chunks in order through `@xterm/headless` 5.5.0. [`take.json`](take.json) stores the selected screen states, not the private session or raw terminal stream. Each run maps output indices to `[elapsedMilliseconds, rowIds]`. Rows contain `[column, styleId, characters]` runs, omitting unstyled blank space. Styles are foreground/background RGB and attribute flags. `film.py` checks the input digest before drawing. The terminal text, positions, colors and cursor come from Pi. The font rasterization, exposure, focus masks, camera, timing and captions below the terminal are editorial. We cut waits and intermediate output, condensed typing, and held key results for reading.
+Pi ran in a 68-column × 16-row pseudo-terminal, in fullscreen mode with the dark theme. We replayed the output chunks in order through `@xterm/headless` 5.5.0. [`take.json`](take.json) stores the selected screen states, not the private session or raw terminal stream. Each run maps output indices to `[elapsedMilliseconds, rowIds]`. Rows contain `[column, styleId, characters]` runs, omitting unstyled blank space. Styles are foreground/background RGB and attribute flags. `film.py` checks the input digest before drawing. The terminal text, positions, colors and cursor come from Pi. The edit changes font rasterization, exposure, focus and timing. We cut waits and intermediate output, condensed typing and held key results for reading. There is no caption track or text over the recorded UI.
 
-Reference build: Linux x86-64, Python 3.12.3, Pillow 12.3.0 (FreeType 2.14.3), `fonts-inter` 4.0, `fonts-dejavu-core` and `fonts-dejavu-extra` 2.37 under `/usr/share/fonts`, `ffmpeg` and `ffprobe` N-125907-ga7e72069f1-20260802 with libx264 core 165. Matching tool and font builds matter for byte comparison. These are not package dependencies.
+The static README cover uses event 189 of the Astra take, while Pi is editing `export.js`. `cover.py` lights the terminal behind a centered wordmark. The italic Pi is Libron Bold Italic; persistent is Source Serif Pro Semibold. `wordmark.png` stores only the lettering mask, so neither typeface is needed to reproduce the poster.
+
+Reference build: Linux x86-64, Python 3.12.3, Pillow 12.3.0 (FreeType 2.14.3), `fonts-dejavu-core` and `fonts-dejavu-extra` 2.37 under `/usr/share/fonts`, `ffmpeg` and `ffprobe` N-125907-ga7e72069f1-20260802 with libx264 core 165. Matching tool and font builds matter for byte comparison. These are not package dependencies.
 
 From the repo root, prepare an isolated environment once:
 

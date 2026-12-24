@@ -1,12 +1,8 @@
 # pi-persistent
 
+[![Pi persistent — working on a goal with GPT-6.3 Astra in Pi. Watch the 30-second terminal demo.](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.png)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.mp4)
+
 Give Pi a goal, a way to check it, and room to keep working across turns. The extension combines renewable persistent reasoning on compatible Astra models with a session-local goal loop that works with other models too.
-
-![Two Pi terminal sessions. A CSV repair fails npm test. DeepSeek continues in wave 1. In a separate Astra run, wave 2 receives the failed check and finishes with Last check · PASS.](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.gif)
-
-**The agent added the header. The CSV was still broken.** In two recorded Pi sessions on the same small exercise, `npm test` caught a field with a comma. DeepSeek Flash kept working without a second prompt. In a separate Astra run, `--wave-turns 3` forced an early handoff so you can see the next wave pick up the failure. Both runs passed the three checks.
-
-[Silent MP4 (30 seconds)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.mp4) · [Static preview (PNG)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.png) · [Rebuild the demo](https://github.com/amidrent/pi-persistent/tree/main/scripts/demo)
 
 ```text
 /goal --persistent --verify "npm test" --deliverable dist/report.json Fix the report generator and rebuild the sample report
@@ -212,6 +208,8 @@ Normal autonomous continuations happen before settlement. After Pi finishes its 
 Backoff waits settle immediately and run on a cancellable timer. New input, another run, a session switch or shutdown cancels the wait. BB Stop closes the RPC session. In standalone Pi 1.10.0 RPC, raw `abort` alone does not signal an already running natural-yield verification or idle timer. Send `/goal pause`, `/goal clear` or close stdin for those cases.
 
 ## Development
+
+[Terminal recording (GIF)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.gif) · [Reproduce the two Pi sessions and rebuild the demo](https://github.com/amidrent/pi-persistent/tree/main/scripts/demo)
 
 The contract suite targets Pi 1.10.0. From a fresh checkout, install the development dependencies and pinned Pi peers, then run the checks in Bash.
 

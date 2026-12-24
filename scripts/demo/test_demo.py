@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from PIL import Image, ImageChops, ImageStat
 
+import cover
 import film
 import render
 
@@ -52,7 +53,7 @@ class Timeline(unittest.TestCase):
             for tick in range(round(start * 60), round(end * 60)):
                 t = tick / 60
                 i, u = film.state(t)
-                source, _, (columns, center), bands, _ = film.SHOTS[i]
+                source, _, (columns, center), bands = film.SHOTS[i]
                 self.assertEqual((source, u), (run, 0))
                 indices = film.rows(run, film.event_at(i, t))
                 for y, phrase in proof.items():
@@ -83,10 +84,19 @@ class Delivery(unittest.TestCase):
             self.assertTrue(set(range(round(a*1000) + 50, round(b*1000) + 1, 50)) <= set(times))
         self.assertTrue(all(t % 50 == 0 for t in times))
 
-    def test_missing_font(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(film, 'SANS', Path(tmp) / 'missing.otf'):
-            with self.assertRaises(OSError):
-                film.subtitle.__wrapped__(0)
+    def test_live_cover(self):
+        rows = film.rows('astra', 189)
+        for y, phrase in [(7, 'edit export.js'), (10, 'Working'),
+                          (14, 'gpt-6.3-astra • persistent'), (15, 'Goal active · W1')]:
+            self.assertIn(phrase, text(rows[y]))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cover, 'MARK', Path(tmp) / 'missing.png'):
+            with self.assertRaises(FileNotFoundError):
+                film.poster()
+
+    def test_no_caption_strip(self):
+        for start, _ in film.HOLDS:
+            bottom = film.frame(start).crop((0, 1053, 1920, 1080))
+            self.assertEqual(len(bottom.getcolors()), 1)
 
     def test_encoder_failure_preserves_assets(self):
         with (tempfile.TemporaryDirectory() as tmp, patch.object(render, 'ASSETS', Path(tmp)),
@@ -132,7 +142,7 @@ class Delivery(unittest.TestCase):
                 for shot in (mp4, gif.convert('RGB')):
                     diff = ImageChops.difference(expected, shot)
                     for line in proof:
-                        y = round(224 + (line + .5 - center) * step)
+                        y = round(270 + (line + .5 - center) * step)
                         error = ImageStat.Stat(diff.crop((28, y-10, 780, y+10))).mean
                         self.assertLess(max(error), 8, (i, line))
 
