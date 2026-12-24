@@ -1,6 +1,6 @@
 # pi-persistent
 
-[![Pi persistent — working on a goal with GPT-6.3 Astra in Pi. Watch the 30-second terminal demo.](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.png)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.mp4)
+![Pi persistent — GPT-6.3 Astra working on an active goal in Pi’s persistent mode.](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.png)
 
 Give Pi a goal, a way to check it, and room to keep working across turns. The extension combines renewable persistent reasoning on compatible Astra models with a session-local goal loop that works with other models too.
 
@@ -208,8 +208,6 @@ Normal autonomous continuations happen before settlement. After Pi finishes its 
 Backoff waits settle immediately and run on a cancellable timer. New input, another run, a session switch or shutdown cancels the wait. BB Stop closes the RPC session. In standalone Pi 1.10.0 RPC, raw `abort` alone does not signal an already running natural-yield verification or idle timer. Send `/goal pause`, `/goal clear` or close stdin for those cases.
 
 ## Development
-
-[Terminal recording (GIF)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.gif) · [Reproduce the two Pi sessions and rebuild the demo](https://github.com/amidrent/pi-persistent/tree/main/scripts/demo)
 
 The contract suite targets Pi 1.10.0. From a fresh checkout, install the development dependencies and pinned Pi peers, then run the checks in Bash.
 
