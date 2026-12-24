@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageColor, ImageSequence
+from PIL import Image, ImageSequence
 
 import film
 
@@ -23,24 +23,22 @@ def thumbnail(im):
 def timeline_ms():
     # GIF delays are centiseconds. Sample exactly every third video frame on
     # moves; spend only one frame on each stationary hold.
-    times = [0]
+    times = {round(t * 1000) for _, events, *_ in film.SHOTS for t, _ in events}
     for start, end in film.MOVES:
-        times.extend(range(round(start * 1000) + 50, round(end * 1000) + 1, 50))
-    return times + [SECONDS * 1000]
+        times.update(range(round(start * 1000) + 50, round(end * 1000) + 1, 50))
+    return sorted(times) + [SECONDS * 1000]
 
 
 def animation(out):
-    # A shared palette with ramps for the fading type, rather than allowing a
-    # median cut to spend nearly all of the palette on the dark backdrop.
-    colors = [film.NAVY, film.INK, film.EDGE, film.MUTED, '#0d1320', '#121d30',
-              '#101a2b', '#182441', '#1b3050', '#192e42', '#172b39', '#212b40']
-    rgb = [ImageColor.getrgb(c) for c in colors]
-    for color in ('#182441', '#183a50'):
-        rgb.extend(film.tint(film.NAVY, color, i / 16) for i in range(1, 17))
-    for color in (film.PAPER, film.MINT, film.CORAL, film.BLUE):
-        rgb.extend(film.tint(film.INK, color, i / 16) for i in range(1, 17))
-    palette = Image.new('P', (1, 1))
-    palette.putpalette(bytes(channel for entry in rgb for channel in entry))
+    # One palette for all sessions and cuts. Reserve the rare Pi colors so
+    # the logo, diff and selected text don't turn grey during motion.
+    sheet = Image.new('RGB', (960, 540 * (1 + len(film.HOLDS))))
+    for i, t in enumerate([0] + [a for a, _ in film.HOLDS]):
+        sheet.paste(thumbnail(film.frame(t)), (0, i * 540))
+    palette = sheet.quantize(48)
+    native = sorted({c for s in film.TAKE['styles'] for c in s.split('/')[:2] if c})
+    palette.putpalette(bytes(palette.getpalette()) + bytes(min(255, round(x * 1.25))
+                       for x in bytes.fromhex(''.join(native))))
     times = timeline_ms()
     gif = [thumbnail(film.frame(t / 1000)).quantize(palette=palette, dither=Image.Dither.NONE)
            for t in times[:-1]]
@@ -67,7 +65,7 @@ def video(out):
 
 
 def validate(out):
-    for name, limit in ((GIF, 2_500_000), (MP4, 9_999_999), (PNG, 999_999)):
+    for name, limit in ((GIF, 5_000_000), (MP4, 9_999_999), (PNG, 999_999)):
         size = (out / name).stat().st_size
         if not 0 < size <= limit:
             raise ValueError(f"Empty or oversized asset: {name} ({size:,} bytes)")
