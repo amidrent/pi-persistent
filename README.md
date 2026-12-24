@@ -2,11 +2,11 @@
 
 Give Pi a goal, a way to check it, and room to keep working across turns. The extension combines renewable persistent reasoning on compatible Astra models with a session-local goal loop that works with other models too.
 
-![The agent says “Done” but the CSV header is missing. Pi runs npm test, carries the failure into a fresh wave, and checks the repaired export before completing the goal.](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.gif)
+![Two Pi terminal sessions. A CSV repair fails npm test. DeepSeek continues in wave 1. In a separate Astra run, wave 2 receives the failed check and finishes with Last check · PASS.](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.gif)
 
-**What if the agent stops too soon?** In this illustration (not a live recording), a failing test keeps the goal open. When context fills up, Pi carries the goal and the failed check into a fresh wave in the same session. The agent restores the CSV header and the test passes.
+**The agent added the header. The CSV was still broken.** In two recorded Pi sessions on the same small exercise, `npm test` caught a field with a comma. DeepSeek Flash kept working without a second prompt. In a separate Astra run, `--wave-turns 3` forced an early handoff so you can see the next wave pick up the failure. Both runs passed the three checks.
 
-[Silent MP4 (29 seconds)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.mp4) · [Static preview (PNG)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.png) · [Rebuild the demo](https://github.com/amidrent/pi-persistent/tree/main/scripts/demo)
+[Silent MP4 (30 seconds)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.mp4) · [Static preview (PNG)](https://raw.githubusercontent.com/amidrent/pi-persistent/main/docs/assets/pi-persistent.png) · [Rebuild the demo](https://github.com/amidrent/pi-persistent/tree/main/scripts/demo)
 
 ```text
 /goal --persistent --verify "npm test" --deliverable dist/report.json Fix the report generator and rebuild the sample report
