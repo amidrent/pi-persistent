@@ -1,201 +1,255 @@
-"""Offline edit of the 96 × 28 recording. Coordinates are in terminal cells."""
+"""A single, time-addressable illustration. All geometry is in 1080p pixels."""
 
-import json
-from functools import cache, lru_cache
-from hashlib import sha256
+from functools import lru_cache
+from math import cos, pi, sin
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
 
 HERE = Path(__file__).resolve().parent
-INSTALL = "pi install npm:pi-persistent"
-CELL, PITCH, PAD = 48, 88, 4
-BG, FG, MATTE = "#111417", "#e2e4e6", "#262b33"
-WIDTH, HEIGHT = 1856, 1008
+SANS = Path('/usr/share/fonts/opentype/inter/InterDisplay-SemiBold.otf')
+MONO = Path('/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf')
+SIZE = (1920, 1080)
+SECONDS = 29
+MOVES = ((3.6, 4.4), (8.6, 9.4), (13.6, 14.4), (18.6, 19.4), (23.6, 24.4), (28.1, 28.9))
+HOLDS = tuple(zip([0] + [b for _, b in MOVES[:-1]], [a for a, _ in MOVES]))
+NAVY, PAPER, MUTED = '#090d19', '#f7faff', '#b5c4dc'
+MINT, CORAL, BLUE = '#61f4c4', '#ff927e', '#98baff'
+INK, EDGE = '#101827', '#354762'
+INSTALL = 'pi install npm:pi-persistent'
+HEADS = (
+    ('Agent: “Done.” ', 'Still broken.', CORAL),
+    ('Tell Pi ', 'how to check its work.', MINT),
+    ('Test failed. ', 'Pi keeps working.', CORAL),
+    ('Fresh context. ', 'Same goal.', BLUE),
+    ('Header restored. ', 'Tests pass.', MINT),
+    ('Use /goal ', 'across providers.', MINT),
+)
+# Zoom, optical center x/y, spotlight row (in local panel coordinates).
+CAMERA = ((1, 960, 646, 229), (1.11, 960, 655, 274), (1.04, 917, 640, 231),
+          (.96, 981, 644, 250), (1.08, 984, 645, 174), (1, 960, 642, 386))
+PANEL = (1520, 508)
 
 
-def capture(raw):
-    if sha256(raw).hexdigest() != "c68b5cf0dc52911b561aa6915cbad8b16b1046ecf5ad649e9c533d3b056124b7":
-        raise ValueError("Missing or unreviewed terminal cells")
-    return json.loads(raw)
+@lru_cache(None)
+def font(size, mono=False):
+    return ImageFont.truetype(str(MONO if mono else SANS), size)
 
 
-TAKE = capture((HERE / "screens.json").read_bytes())
-if INSTALL not in (HERE.parents[1] / "README.md").read_text(encoding="utf-8").splitlines():
-    raise ValueError("Install command differs from README")
+def label(draw, x, y, text, size, color=PAPER, mono=False, anchor='lm'):
+    face = font(size, mono)
+    draw.text((x, y), text, color, font=face, anchor=anchor)
+    return x + draw.textlength(text, font=face)
 
 
-@cache
-def mono(size, flags=""):
-    face = "DejaVuSans" if "dots" in flags else "DejaVuSansMono"
-    weight = ("Bold" if "b" in flags else "") + ("Oblique" if "i" in flags else "")
-    filename = face + ("-" + weight if weight else "") + ".ttf"
-    return ImageFont.truetype("/usr/share/fonts/truetype/dejavu/" + filename, size,
-                              layout_engine=ImageFont.Layout.BASIC)
+def mix(a, b, t):
+    return a + (b - a) * t
 
 
-@cache
-def sans(size):
-    return ImageFont.truetype("/usr/share/fonts/opentype/inter/InterDisplay-SemiBold.otf", size)
+def ease(t):
+    t = min(1, max(0, t))
+    return t * t * (3 - 2 * t)
 
 
-@cache
-def row(index):
-    line = Image.new("RGB", (96 * CELL, PITCH), BG)
-    draw = ImageDraw.Draw(line)
-    for col, style, chars in TAKE["rows"][index]:
-        fg, bg, flags = TAKE["styles"][style].split("/")
-        fg, bg = "#" + fg if fg else FG, "#" + bg if bg else BG
-        if "r" in flags:
-            fg, bg = bg, fg
-        x, end = CELL * col, CELL * (col + len(chars))
-        line.paste(bg, (x, 0, end, PITCH))
-        for k, char in enumerate(chars):
-            face = mono(66, "dots") if "⠀" <= char <= "⣿" else mono(80, flags)
-            draw.text((x + k * CELL, 70), char, fg, face, "ls", stroke_width=1)
-        if "u" in flags:
-            line.paste(fg, (x, 77, end, 81))
-    return line
+def state(t):
+    """Return outgoing beat and linear phase within the move to its successor."""
+    for i, (start, end) in enumerate(MOVES):
+        if t < end:
+            return i, max(0, (t - start) / (end - start))
+    return 0, 0
 
 
-@lru_cache(2)
-def screen(state):
-    im = Image.new("RGB", ((96 + 2 * PAD) * CELL, (28 + 2 * PAD) * PITCH), BG)
-    for y, index in enumerate(TAKE["states"][str(state)]):
-        im.paste(row(index), (PAD * CELL, (y + PAD) * PITCH))
+def camera(i, u):
+    return tuple(mix(a, b, ease(u)) for a, b in zip(CAMERA[i], CAMERA[(i + 1) % len(CAMERA)]))
+
+
+def tint(a, b, t):
+    return tuple(round(mix(x, y, t)) for x, y in zip(ImageColor.getrgb(a), ImageColor.getrgb(b)))
+
+
+def tick(d, x, y, color, fail=False):
+    d.ellipse((x - 25, y - 25, x + 25, y + 25), color)
+    if fail:
+        for sign in (-1, 1):
+            d.line((x - 10, y - sign * 10, x + 10, y + sign * 10), INK, 6)
+    else:
+        d.line((x - 13, y, x - 4, y + 9, x + 14, y - 10), INK, 6, joint='curve')
+
+
+def arrow(d, x, y, w, color):
+    d.line((x, y, x + w, y), color, 5)
+    d.line((x + w - 19, y - 18, x + w, y, x + w - 19, y + 18), color, 5)
+
+
+@lru_cache(None)
+def background():
+    # Static lighting and contour lines keep the camera anchored in the loop.
+    im = Image.new('RGB', SIZE, NAVY)
+    for box, color in [((360, 485, 1560, 965), '#183a50'), ((1200, -400, 2190, 260), '#182441')]:
+        mask = Image.new('L', SIZE)
+        ImageDraw.Draw(mask).ellipse(box, 255)
+        im.paste(color, (0, 0, *SIZE), mask.filter(ImageFilter.GaussianBlur(235)))
+    d = ImageDraw.Draw(im)
+    for n in range(24):
+        path = [(x, 760 + n * 11 + 135 * sin(x / 280 + n / 21) - .13 * x) for x in range(-5, 1931, 4)]
+        d.line(path, tint('#15243b', '#23505a', n / 24), 2)
+    # A continuous thread, drawn as a tilted lemniscate.
+    d.line([(164 + 48 * cos(t / 50), 100 + 23 * sin(2 * t / 50) - 9 * cos(t / 50))
+            for t in range(316)], MINT, 10, joint='curve')
+    label(d, 238, 99, 'pi-persistent', 55)
     return im
 
 
-def smooth(x):
-    x = min(1, max(0, x))
-    return x * x * (3 - 2 * x)
+@lru_cache(None)
+def title(i):
+    im = Image.new('RGBA', (1760, 168))
+    d = ImageDraw.Draw(im)
+    main, accent, color = HEADS[i]
+    x = label(d, 32, 77, main, 108)
+    end = label(d, x, 77, accent, 108, color)
+    if end > 1728:
+        raise ValueError('Headline exceeds the title safe area')
+    return im
 
 
-@cache
-def corners():
-    mask = Image.new("L", (WIDTH, HEIGHT))
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, WIDTH - 1, HEIGHT - 1), 20, fill=255)
-    return mask
+@lru_cache(None)
+def shell():
+    im = Image.new('RGBA', PANEL)
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((1, 1, 1518, 506), 38, INK, EDGE, 3)
+    return im
 
 
-@lru_cache(2)
-def shot(state, left, center, columns, focus, caption):
-    rows = HEIGHT / WIDTH * columns * CELL / PITCH
-    top = center - rows / 2
-    x, y = (left + PAD) * CELL, (top + PAD) * PITCH
-    crop = (x, y, x + columns * CELL, y + rows * PITCH)
-    view = screen(state).resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS, crop, reducing_gap=2)
-    # Shade peripheral rows only; no lines, prompts or cursor are composited.
-    if focus:
-        lo, hi, amount = focus
-        ramp = bytes(round(255 * amount * smooth(max(lo - r, r - hi) / 1.1))
-                     for r in (top + py * rows / HEIGHT for py in range(HEIGHT)))
-        veil = Image.frombytes("L", (1, HEIGHT), ramp).resize(view.size)
-        view.paste(BG, mask=veil, box=(0, 0, WIDTH, HEIGHT))
-    if columns < 95:
-        fade = Image.linear_gradient("L")
-        edge = fade.transpose(Image.Transpose.ROTATE_90).resize((104, HEIGHT))
-        view.paste(BG, (WIDTH - 104, 0, WIDTH, HEIGHT), edge)
-        if left > 0:
-            view.paste(BG, (0, 0, 104, HEIGHT), edge.transpose(Image.Transpose.FLIP_LEFT_RIGHT))
-        edge = fade.resize((WIDTH, 70))
-        view.paste(BG, (0, HEIGHT - 70, WIDTH, HEIGHT), edge)
-        view.paste(BG, (0, 0, WIDTH, 70), edge.transpose(Image.Transpose.FLIP_TOP_BOTTOM))
-    out = Image.new("RGB", (1920, 1080), MATTE)
-    out.paste(view, (32, 36), corners())
-    if caption:
-        shade = Image.linear_gradient("L").resize((1920, 162))
-        out.paste("#101316", (0, 796, 1920, 958), shade)
-        out.paste("#101316", (0, 958, 1920, 1080))
-        face = mono(70) if caption == INSTALL else sans(58)
-        ImageDraw.Draw(out).text((960, 998), caption, FG, face, "mm")
-    return out
+@lru_cache(None)
+def content(i):
+    im = Image.new('RGBA', PANEL)
+    d = ImageDraw.Draw(im)
+    if i != 5:
+        for x in (1348, 1390, 1432):
+            d.ellipse((x - 10, 68, x + 10, 88), '#50637b')
+    if i in (0, 4):
+        fixed = i == 4
+        y = CAMERA[i][3]
+        label(d, 76, 66, 'Wave 2   /   export.csv' if fixed else 'export.csv', 49, MUTED, True)
+        label(d, 80, y, '+' if fixed else '×', 57, MINT if fixed else CORAL, True)
+        label(d, 210, y, 'item,qty' if fixed else '– – – – – – – –', 62, MINT if fixed else CORAL, True)
+        if not fixed:
+            label(d, 1434, y, 'Missing header', 57, CORAL, anchor='rm')
+        for row, data in enumerate(('apples,3', 'pears,2')):
+            label(d, 210, y + 103 + row * (64 if fixed else 87), data, 51, MUTED, True)
+        if fixed:
+            label(d, 1434, y, 'Header added', 54, MINT, anchor='rm')
+            tick(d, 100, 437, MINT)
+            label(d, 158, 436, 'npm test   PASS', 52, MINT, True)
+    elif i == 1:
+        label(d, 76, 76, 'Pi   /   New goal', 50, MUTED)
+        label(d, 75, 275, '›', 83, MINT)
+        x = label(d, 142, 275, '/goal ', 54, PAPER, True)
+        x = label(d, x, 275, '--verify "npm test"', 54, MINT, True)
+        label(d, x, 275, ' Fix CSV export', 54, PAPER, True)
+        label(d, 142, 411, 'Pi runs the check before it stops.', 52, MUTED)
+    elif i == 2:
+        label(d, 76, 76, 'Wave 1   /   Stop check', 50, MUTED)
+        tick(d, 102, 231, CORAL, True)
+        label(d, 167, 231, 'npm test   FAIL', 55, CORAL, True)
+        label(d, 1434, 231, 'Missing header', 57, PAPER, anchor='rm')
+        arrow(d, 80, 392, 65, MINT)
+        label(d, 184, 389, 'Next turn: fix the missing header', 59)
+    elif i == 3:
+        label(d, 76, 76, 'Wave 1   /   Context filling up', 50, MUTED)
+        for n in range(13):
+            x = 832 + n * 30
+            d.rounded_rectangle((x, 60, x + 20, 96), 4, BLUE if n < 11 else EDGE)
+        label(d, 77, 250, 'Wave 1', 70, MUTED)
+        arrow(d, 350, 250, 116, BLUE)
+        label(d, 765, 249, 'Fix CSV export', 62, PAPER, anchor='mm')
+        arrow(d, 1065, 250, 116, BLUE)
+        label(d, 1440, 250, 'Wave 2', 70, BLUE, anchor='rm')
+        label(d, 760, 403, 'Last check:  npm test  /  Missing header', 51, MUTED, True, 'mm')
+    else:
+        for row, (provider, model) in enumerate([('OpenAI', 'Astra'), ('OpenCode Go', 'DeepSeek Flash')]):
+            y = 91 + row * 109
+            label(d, 85, y, provider, 56, MUTED)
+            label(d, 1434, y, model, 59, PAPER, anchor='rm')
+            d.line((550, y, 895, y), EDGE, 3)
+        label(d, 760, 386, '$ ' + INSTALL, 65, MINT, True, 'mm')
+    return im
 
 
-# Cut points reference recorded output events, not instructions to type or run.
-TYPING = (52, 57, 62, 68, 74, 80, 86, 90, 95, 99, 104, 109, 113, 117, 121, 126,
-          131, 135, 139, 143, 147, 151, 159)
-CUTS = [(0, 1296), *((round(2.8 + k * .1, 2), n) for k, n in enumerate(TYPING)),
-        (6.1, 180), (6.4, 245), (6.7, 277), (7.0, 321), (7.3, 324),
-        (7.8, 445), (8.3, 465), (8.65, 501), (9.05, 800), (9.9, 1399),
-        (13.6, 910), (14.05, 940), (14.35, 1030), (14.7, 1110), (15.2, 1212),
-        (19.65, 1266), (20.35, 1280)]
-
-# Hold in/out, left column, center row, width, lit rows and peripheral dimming.
-# Use a log-space lens move between holds. Hard cuts have no flight time.
-WIDE = (-1.5, 14, 99, 0, 28, 0)
-CAMERA = [
-    (0, .1, -.6, 13.7, 53, 9.8, 16, .33),
-    (.65, 2.25, -.6, 13.7, 49, 9.8, 16, .33),
-    (2.8, 3.05, *WIDE),
-    (3.55, 3.8, -1, 22.8, 49, 21, 25.5, .12),
-    (5.0, 5.5, 27, 22.8, 48, 21, 25.5, .12),
-    (6.05, 7.5, *WIDE),
-    (8.15, 9.9, -1, 17.7, 53, 14, 21, .55),
-    (9.9, 9.9, -1, 16, 84, 15, 27, .35),
-    (10.45, 11.55, -.5, 18.6, 45, 18, 20, .58),
-    (12.25, 13.45, 7, 21.6, 51, 22, 25, .55),
-    (14.0, 15.25, *WIDE),
-    (15.95, 18.25, -.5, 12.4, 49, 10, 12.1, .37),
-    (18.65, 19.25, -.5, 14.7, 34, 14, 16, .5),
-    (19.7, 20.35, *WIDE),
-    (21.05, 24, -1, 17.4, 41, 15.9, 19, .67),
-]
-NOTES = [(0, 2.8, "Pi fixes its own HTTP 413 bug"),
-         (3.35, 5.75, "Staged repair of v1.2.0  ·  Local RPC  ·  Sped up"),
-         (15.75, 18.7, "Retry once. Stop on the second 413."), (21.1, 24, INSTALL)]
+def fade(im, layer, xy, opacity):
+    if opacity > 0:
+        alpha = layer.getchannel('A')
+        if opacity < 1:
+            alpha = alpha.point(lambda x: x * opacity)
+        im.paste(layer, xy, alpha)
 
 
-def camera(t):
-    for start, end, *pose in CAMERA:
-        if t < start:
-            u = smooth((t - stop) / (start - stop))
-            pose = [a * (b / a) ** u if i == 2 else a + (b - a) * u
-                    for i, (a, b) in enumerate(zip(previous, pose))]
-            break
-        if t < end:
-            break
-        stop, previous = end, pose
-    return (*pose[:3], tuple(pose[3:]))
+@lru_cache(None)
+def complete():
+    im = Image.new('RGBA', PANEL)
+    label(ImageDraw.Draw(im), 1434, 436, 'Goal complete', 55, MINT, anchor='rm')
+    return im
+
+
+def compose(i, u):
+    j = (i + 1) % len(HEADS)
+    zoom, cx, cy, y = camera(i, u)
+    accent = tint(HEADS[i][2], HEADS[j][2], ease(u))
+    im = background().copy()
+    d = ImageDraw.Draw(im)
+    panel = shell().copy()
+    # The aperture travels independently of the type. The subdued wash leaves
+    # context readable; the narrow edge and the selected line get full light.
+    brush = ImageDraw.Draw(panel)
+    top = round(y) - 66
+    wash = tuple(round(mix(a, b, .15)) for a, b in zip(ImageColor.getrgb(INK), accent))
+    brush.rounded_rectangle((37, top, 1483, top + 132), 18, wash)
+    brush.rounded_rectangle((37, top, 45, top + 132), 4, accent)
+    for n in range(6):
+        x = 1340 + n * 80
+        lit = (1 - ease(u)) * (n == i) + ease(u) * (n == j)
+        d.rounded_rectangle((x, 95, x + 65, 104), 5, tint(EDGE, HEADS[n][2], lit))
+    # Lead the focus pull with the headline so the whole stage never blinks off.
+    for n, phase, direction in ((i, u, -1), (j, 1 - u, 1)):
+        head = ease(phase / .36) if n == i else ease((phase - .35) / .39)
+        fade(im, title(n), (80, 166 + round(direction * head * 46)), 1 - head)
+        travel = ease((phase - .26) / .39) if n == i else ease(phase / .43)
+        fade(panel, content(n), (round(direction * travel * 42), 0), 1 - travel)
+        if n == 4:
+            fade(panel, complete(), (0, 0), 1 - ease(phase / .22))
+    # Feather the dimmer outside the aperture, revealing the surrounding
+    # workspace briefly between focuses. Keep the verdict lit on the last row.
+    shade = Image.new('L', PANEL, round(51 * (1 - sin(pi * u) ** 2)))
+    light = ImageDraw.Draw(shade)
+    light.rectangle((0, top, 1520, top + 132), 0)
+    if i == 4 or j == 4:
+        light.rectangle((0, 390, 1520, 508), round(51 * ease(u if i == 4 else 1 - u)))
+    panel.paste(Image.new('RGBA', PANEL, (0, 0, 0, 255)), mask=shade.filter(ImageFilter.GaussianBlur(14)))
+    panel.putalpha(shell().getchannel('A'))
+    # Invert the camera in floating point. Never re-rasterize type at rounded
+    # font sizes as the lens moves. Crop to the stage for faster offline export.
+    box = (80, 332, 1840, 960)
+    stage = panel.transform((1760, 628), Image.Transform.AFFINE,
+                            (1 / zoom, 0, 760 + (box[0] - cx) / zoom,
+                             0, 1 / zoom, 254 + (box[1] - cy) / zoom), Image.Resampling.BICUBIC)
+    fade(im, stage, box[:2], 1)
+    return im
+
+
+@lru_cache(None)
+def hold(i):
+    return compose(i, 0)
 
 
 def frame(t):
-    state = next(n for at, n in reversed(CUTS) if t >= at)
-    note = next((copy for start, end, copy in NOTES if start <= t < end), "")
-    out = shot(state, *camera(t), note)
-    if t >= 23.75:
-        # Dip through the terminal background. Never superimpose two logs.
-        source = out if t < 23.85 else frame(0)
-        return Image.blend(Image.new("RGB", out.size, BG), source, smooth(abs(t - 23.85) / .1))
-    return out
+    i, u = state(t)
+    return compose(i, u) if u else hold(i)
 
 
 def poster():
-    # The logo and diagnostic strip are crops of the recorded Pi screen.
-    out = Image.new("RGB", (1600, 900), BG)
-    d = ImageDraw.Draw(out)
-
-    def crop(state, x, y, cols, rows, width, height):
-        a, b = (PAD + x) * CELL, (PAD + y) * PITCH
-        return screen(state).resize((width, height), Image.Resampling.LANCZOS,
-                                    (a, b, a + cols * CELL, b + rows * PITCH))
-
-    out.paste(crop(159, 1, 1, 4, 2, 106, 97), (72, 59))
-    d.text((216, 135), "pi-persistent", FG, sans(94), "ls")
-    d.text((1528, 127), "HTTP 413 recovery", "#bbc3cc", sans(56), "rs")
-    strip = crop(1212, 0, 10, 47, 2, 1456, 114)
-    out.paste(strip.getpixel((0, 0)), (72, 213, 1528, 383))
-    out.paste(strip, (72, 241))
-    for x, label, ink in ((88, "W1", FG), (652, "W2", FG), (1198, "Blocked", "#ea9294")):
-        d.text((x, 523), label, ink, mono(76, "b"), "ls")
-    for x, label, ink in ((218, "413: fresh wave", "#91d0ae"), (784, "413 again", "#ea9294")):
-        d.text((x + 187, 478), label, ink, sans(44), "ms")
-        d.line((x, 503, x + 360, 503), ink, 5)
-        d.polygon([(x + 380, 503), (x + 351, 488), (x + 351, 518)], fill=ink)
-    d.line((72, 585, 1528, 585), "#343b42", 2)
-    for y, label, scope in ((655, "/goal and fresh context waves", "Any Pi model"),
-                            (722, "Persistent reasoning", "Compatible Astra models")):
-        d.text((72, y), label, FG, sans(50), "ls")
-        d.text((1528, y), scope, "#b9c1cb", sans(47), "rs")
-    d.text((800, 840), INSTALL, "#b9a9ee", mono(61), "ms")
-    return out
+    im = hold(4).copy()
+    im.paste(background().crop((80, 166, 1840, 334)), (80, 166))
+    d = ImageDraw.Draw(im)
+    x = label(d, 112, 243, 'Don’t stop at “Done.” ', 101)
+    label(d, x, 243, 'Run the test.', 101, MINT)
+    return im.resize((1600, 900), Image.Resampling.LANCZOS)
