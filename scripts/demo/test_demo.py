@@ -1,11 +1,16 @@
 """Offline storyboard invariants and checks against the shipped files."""
 
+import re
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 import film
+import render
 
 
 class Timeline(unittest.TestCase):
@@ -57,6 +62,66 @@ class Timeline(unittest.TestCase):
             for word in required:
                 self.assertIn(word, words)
         self.assertGreater(film.complete().getbbox()[0], 800)
+
+
+class Delivery(unittest.TestCase):
+    def test_timeline_sampling(self):
+        times = render.timeline_ms()
+        self.assertEqual((times[0], times[-1]), (0, 29000))
+        for a, b in film.MOVES:
+            self.assertTrue(set(range(round(a*1000) + 50, round(b*1000) + 1, 50)) <= set(times))
+        self.assertTrue(all(t % 50 == 0 for t in times))
+
+    def test_missing_font(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(film, 'SANS', Path(tmp) / 'missing.otf'):
+            with self.assertRaises(OSError):
+                film.font.__wrapped__(108)
+
+    def test_encoder_failure_preserves_assets(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(render, 'ASSETS', Path(tmp)),
+              patch.object(render, 'animation'), patch.object(render, 'video', side_effect=OSError)):
+            for name in (render.GIF, render.MP4, render.PNG):
+                (Path(tmp) / name).write_bytes(b'original')
+            with self.assertRaises(OSError):
+                render.build(False)
+            for name in (render.GIF, render.MP4, render.PNG):
+                self.assertEqual((Path(tmp) / name).read_bytes(), b'original')
+
+    def test_reject_bad_timing(self):
+        # Keep total runtime intact: sliding just one boundary must fail too.
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in (render.PNG, render.MP4):
+                (Path(tmp) / name).symlink_to(render.ASSETS / name)
+            data = (render.ASSETS / render.GIF).read_bytes()
+            # The first two graphic control extensions store delays in centiseconds.
+            headers = re.finditer(rb'\x21\xf9\x04.(..).\x00', data, re.S)
+            first, second = (next(headers).start(1) for _ in range(2))
+            broken = bytearray(data)
+            broken[first] += 1
+            broken[second] -= 1
+            (Path(tmp) / render.GIF).write_bytes(broken)
+            with self.assertRaisesRegex(ValueError, 'GIF duration'):
+                render.validate(Path(tmp))
+
+    def test_decoded_holds(self):
+        render.validate(render.ASSETS)
+        with Image.open(render.ASSETS / render.PNG) as poster:
+            self.assertEqual(poster.tobytes(), film.poster().tobytes())
+        with Image.open(render.ASSETS / render.GIF) as gif:
+            for i, (start, end) in enumerate(film.HOLDS):
+                t = (start + end) / 2
+                raw = subprocess.check_output([
+                    'ffmpeg', '-v', 'error', '-ss', str(t), '-i', render.ASSETS / render.MP4,
+                    '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+                mp4 = render.thumbnail(Image.frombytes('RGB', film.SIZE, raw))
+                gif.seek(render.timeline_ms().index(round(start * 1000)))
+                expected = render.thumbnail(film.frame(t))
+                zoom, _, cy, focus = film.CAMERA[i]
+                y = round((cy + (focus - 254) * zoom) / 2)
+                for shot in (mp4, gif.convert('RGB')):
+                    diff = ImageChops.difference(expected, shot)
+                    for rect in [(50, 80, 910, 162), (120, y-32, 840, y+32), (120, 350, 840, 430)]:
+                        self.assertLess(max(ImageStat.Stat(diff.crop(rect)).mean), 7, (i, rect))
 
 
 if __name__ == '__main__':

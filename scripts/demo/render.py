@@ -6,39 +6,45 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageSequence
+from PIL import Image, ImageColor, ImageSequence
 
 import film
 
 ROOT = film.HERE.parents[1]
 ASSETS = ROOT / "docs/assets"
 GIF, MP4, PNG = (f"pi-persistent.{ext}" for ext in ("gif", "mp4", "png"))
-FPS, SECONDS = 60, 24
+FPS, SECONDS = 60, film.SECONDS
 
 
 def thumbnail(im):
     return im.resize((960, 540), Image.Resampling.LANCZOS)
 
 
+def timeline_ms():
+    # GIF delays are centiseconds. Sample exactly every third video frame on
+    # moves; spend only one frame on each stationary hold.
+    times = [0]
+    for start, end in film.MOVES:
+        times.extend(range(round(start * 1000) + 50, round(end * 1000) + 1, 50))
+    return times + [SECONDS * 1000]
+
+
 def animation(out):
-    # Sample the same edit sparsely. Keep every native change and hold; spend
-    # fewer frames on camera travel than the video. All times below are seconds.
-    times = {t for t, _ in film.CUTS} | {23.8, 23.95}
-    for start, end, *_ in film.CAMERA + film.NOTES:
-        times.update([start, end])
-    for a, b in zip(film.CAMERA, film.CAMERA[1:]):
-        if b[0] > a[1]:
-            times.add(round((a[1] + b[0]) / 2, 2))
-    times = sorted(times)
-    sheet = Image.new("RGB", (960, 540 * 6))
-    for row, t in enumerate((1, 5, 8.5, 10.7, 17, 22)):
-        sheet.paste(thumbnail(film.frame(t)), (0, 540 * row))
-    palette = sheet.quantize(72)
-    # Retain even low-frequency native colors (logo, spinner, diff and cursor).
-    native = sorted({color for style in film.TAKE["styles"] for color in style.split("/")[:2] if color})
-    palette.putpalette(bytes(palette.getpalette()) + bytes.fromhex("".join(native)))
-    gif = [thumbnail(film.frame(t)).quantize(palette=palette, dither=Image.Dither.NONE) for t in times[:-1]]
-    durations = [round((b - a) * 1000) for a, b in zip(times, times[1:])]
+    # A shared palette with ramps for the fading type, rather than allowing a
+    # median cut to spend nearly all of the palette on the dark backdrop.
+    colors = [film.NAVY, film.INK, film.EDGE, film.MUTED, '#0d1320', '#121d30',
+              '#101a2b', '#182441', '#1b3050', '#192e42', '#172b39', '#212b40']
+    rgb = [ImageColor.getrgb(c) for c in colors]
+    for color in ('#182441', '#183a50'):
+        rgb.extend(film.tint(film.NAVY, color, i / 16) for i in range(1, 17))
+    for color in (film.PAPER, film.MINT, film.CORAL, film.BLUE):
+        rgb.extend(film.tint(film.INK, color, i / 16) for i in range(1, 17))
+    palette = Image.new('P', (1, 1))
+    palette.putpalette(bytes(channel for entry in rgb for channel in entry))
+    times = timeline_ms()
+    gif = [thumbnail(film.frame(t / 1000)).quantize(palette=palette, dither=Image.Dither.NONE)
+           for t in times[:-1]]
+    durations = [b - a for a, b in zip(times, times[1:])]
     gif[0].save(out / GIF, save_all=True, append_images=gif[1:], loop=0, duration=durations, optimize=True)
 
 
@@ -49,9 +55,13 @@ def video(out):
            "-color_trc", "bt709", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "4",
            "-preset", "fast", "-crf", "21", "-movflags", "+faststart", "-fflags", "+bitexact", out / MP4]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+        previous = None
         for i in range(FPS * SECONDS):
             im = film.frame(i / FPS)
-            proc.stdin.write(im.tobytes())
+            if im is not previous:
+                pixels = im.tobytes()
+                previous = im
+            proc.stdin.write(pixels)
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, cmd)
 
@@ -69,8 +79,9 @@ def validate(out):
         if gif.format != "GIF" or gif.size != (960, 540) or gif.info.get("loop") != 0:
             raise ValueError("Expected a looping 960×540 GIF")
         first = gif.convert("RGB").tobytes()
-        duration = sum(frame.info["duration"] for frame in ImageSequence.Iterator(gif))
-        if duration != SECONDS * 1000 or gif.n_frames < 2 or first != gif.convert("RGB").tobytes():
+        delays = [frame.info['duration'] for frame in ImageSequence.Iterator(gif)]
+        times = timeline_ms()
+        if delays != [b - a for a, b in zip(times, times[1:])] or first != gif.convert('RGB').tobytes():
             raise ValueError("Wrong GIF duration or loop seam")
     video = (out / MP4).read_bytes()
     if video.index(b"moov") > video.index(b"mdat"):
@@ -83,7 +94,7 @@ def validate(out):
             (stream["width"], stream["height"]) != (1920, 1080) or stream["avg_frame_rate"] != f"{FPS}/1" or
             float(stream["duration"]) != SECONDS or len(frames) != FPS * SECONDS or
             any(abs(float(f["pts_time"]) - i / FPS) > 1e-6 for i, f in enumerate(frames))):
-        raise ValueError("Expected silent 24s 1080p60 H.264 yuv420p")
+        raise ValueError(f"Expected silent {SECONDS}s 1080p60 H.264 yuv420p")
     subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", out / MP4, "-f", "null", "-"], check=True)
 
 
