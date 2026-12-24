@@ -1,38 +1,40 @@
-# Pi fixes itself — the 24-second edit
+# How Pi checks a CSV repair
 
-This staged repair uses a local test server. The patch exists only in the demo workspace. Astra ran in Pi 1.10.0 with pi-persistent v1.2.1 and worked on a copy of v1.2.0. The copy included two [HTTP 413 regression cases](../../test/rpc-integration.test.ts) from v1.2.1, the server fixture and a diagnostic that reports observed requests and goal state.
+The [29-second README animation](../../docs/assets/pi-persistent.mp4) illustrates `/goal --verify "npm test" Fix CSV export`. It is not a recording, benchmark or replica of Pi's terminal. The rows, test output and context gauge are illustrative. The build does not run Pi or contact a provider.
 
-The recorded command was `/goal --verify 'bash verify.sh' Fix HTTP 413 recovery in pi-persistent`. The demo’s `verify.sh` ran the two cases. Both failed initially. Astra changed only `src/harness/loop.ts`. The same tests then passed:
+A failed check at a natural stop gives the next turn evidence to act on. It does **not** trigger a new wave by itself. As context fills up, the [handoff](../../src/harness/prompts.ts) carries the objective, check and failure into fresh context in the same session. The agent changes the file and passes the check. See the [goal rules](../../README.md#goals) for budgets, no-progress stops and what qualifies as a change.
 
-- Waves enabled: the local RPC session makes one handoff (W1 → W2) and blocks on the second 413. Two requests total.
-- Waves disabled: the session blocks on the first 413 and stays in W1.
-
-Astra’s editing session stayed in W1 and completed its goal. The result covers these two cases. A new live run can produce a different edit.
+The end card shows alternative provider/model choices for `/goal`, not an automatic switch. The goal loop works independently of [renewable reasoning on compatible Astra routes](../../README.md#persistent-reasoning). The [cross-model pilot](../../docs/BENCHMARK.md) includes a DeepSeek Flash run with `/goal`.
 
 ## Rebuild offline
 
-The build uses the checked-in terminal cells and local tools. It runs offline without Pi or an account. Reference setup: Linux x86-64 (Ubuntu 24.04), Python 3.12, Pillow 13.0.0, `ffmpeg` and `ffprobe` 6.1.1 with libx264 (core 164), `fonts-dejavu-core` and `fonts-dejavu-extra` 2.37, `fonts-inter` 4.0. The renderer expects the distro's DejaVu Sans and Mono TTFs and Inter Display SemiBold OTF under `/usr/share/fonts`. These tools stay outside the npm package.
+Reference build: Linux x86-64, Python 3.12.3, Pillow 12.3.0 (FreeType 2.14.3), `fonts-inter` 4.0 and `fonts-dejavu-core` 2.37 under `/usr/share/fonts`, `ffmpeg` and `ffprobe` N-125907-ga7e72069f1-20260802 with libx264 core 165. Matching binaries and fonts matter for byte comparison. These are demo tools only; the npm package does not depend on them.
 
-From the repository root, prepare a separate environment once (or use an existing one with this Pillow wheel):
+From the repository root, prepare a local environment once:
 
 ```sh
 uv venv .scratch/demo --python 3.12
-uv pip install --python .scratch/demo/bin/python Pillow==13.0.0
+uv pip install --python .scratch/demo/bin/python Pillow==12.3.0
 ```
 
-Then, with no network needed:
+With the tools installed, no network or account is needed. Run one export at a time:
 
 ```sh
+# Validate the checked-in media and inspect decoded frames.
 .scratch/demo/bin/python -B scripts/demo/test_demo.py
+# Rebuild in .scratch and compare all three files without overwriting them.
 .scratch/demo/bin/python -B scripts/demo/render.py --check
-# To replace the three files in docs/assets instead of comparing:
+# After an intentional edit, regenerate docs/assets/pi-persistent.{mp4,gif,png}.
 .scratch/demo/bin/python -B scripts/demo/render.py
 ```
 
-Run one export at a time. `--check` rebuilds in `.scratch`, decodes and validates the outputs, then compares them byte for byte with the checked-in files. Use matching tool and font builds for that comparison. The default mode replaces files only after all three candidates validate. A changed capture, missing input, failed encoder, broken loop or format mismatch is an error.
+`film.py` defines the artwork, reading holds and six eased moves. `render.py` renders 1,740 frames at 60 fps, samples every third frame during motion for the looping GIF and coalesces stationary frames. It validates all three files before installing any of them. The [PNG](../../docs/assets/pi-persistent.png) also works without playback.
 
-## Source and edit
+## Inspect the edit
 
-The private recording was replayed at 96 columns × 28 rows using xterm.js, applying the recorded output chunks in order. `screens.json` contains only selected terminal cells. `states` maps output-event numbers to 28 row indices. Each row holds `[column, style index, text]` runs; styles encode foreground/background RGB and bold, italic, underline or reverse flags. Empty regions include omitted paths, usage details and unrelated output. The raw terminal stream and session stay private. `film.py` pins the reviewed selection by SHA-256.
+View the [GIF](../../docs/assets/pi-persistent.gif) and MP4 at 720 px wide. Compare the missing row at 2 s with the repaired row at 21 s. Check the command (6 s), failed stop check (11 s), wave handoff (16 s), provider choices and installation command (26 s). Watch the moves around 4, 9, 14, 19 and 24 s and the return at 28.1–28.9 s for jumps or palette flicker. To inspect the handoff in the encoded video:
 
-The cold open and the detailed 413 branch use Pi's expanded history from the same recording (events 1296 and 1399). The edit cuts back to the actual prompt, skips waits and magnifies the native diff and results. The local diagnostic at event 1212 is distinct from the outer `Goal complete` and `Last check · PASS` at event 1280. Bottom captions and the install command are editorial, outside the recorded text. The poster uses crops of the Pi logo and RPC output. The silent MP4 renders the camera moves at 60 fps; the looping GIF samples fewer intermediate positions on the same timeline.
+```sh
+ffprobe -v error -show_streams docs/assets/pi-persistent.mp4
+ffmpeg -v error -ss 16 -i docs/assets/pi-persistent.mp4 -frames:v 1 -vf scale=720:405 .scratch/handoff.png
+```
