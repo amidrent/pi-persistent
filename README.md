@@ -218,7 +218,7 @@ npm install --no-save --no-package-lock --include=dev \
   @earendil-works/pi-ai@1.10.0 @earendil-works/pi-tui@1.10.0 typebox@1.3.27
 npm run typecheck
 npm test
-node --test --experimental-test-coverage dist-test/test/{controls,invariants,loop,masking,parse,pbt,pi-config,render,verify,wire}.test.js
+node --test --experimental-test-coverage dist-test/test/{controls,harness-helpers,invariants,loop,masking,parse,pbt,pi-config,render,verify,wire}.test.js
 npm run check
 npm run test:mutants
 ```

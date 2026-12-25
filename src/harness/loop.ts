@@ -15,7 +15,7 @@ import { activeWallSec, effectiveVerifyDeadlineMs, hardLimit, remainingWallMs, r
 import { anchorDigest } from "../model-layer/controls.ts";
 import { syncVirtualModelsFromRegistry } from "../model-layer/virtual-models.ts";
 import { isUnsupportedDisabledEffort400, resolveRoute, WireAdapter, type RequestMeta } from "../model-layer/wire.ts";
-import { maskToolResult } from "../masking/mask.ts";
+import { maskToolResult, pruneOldMaskedLogs } from "../masking/mask.ts";
 import { VerificationInterrupted } from "../verify/deliverables.ts";
 import { computeWorkspaceFingerprint, type Fingerprint } from "../verify/fingerprint.ts";
 import { normalizeVisibleText, turnDigest } from "../verify/normalize.ts";
@@ -65,7 +65,7 @@ export class GoalLoop implements LoopHost {
   readonly state = new SessionState();
   readonly wire = new WireAdapter();
   pendingCreate?: PendingCreate;
-  waitForQuotaIdle?: () => Promise<void> | undefined;
+  waitForQuotaIdle?: (ctx?: ExtensionContext) => Promise<void> | undefined;
   private quotaIdle?: Promise<void>;
   private runOwner: "none" | "unrelated" | { goalId: string } = "none";
   private activeGoalThisTurnId: string | null = null;
@@ -867,7 +867,7 @@ export class GoalLoop implements LoopHost {
     if (goal.quotaWaits >= goal.maxQuotaWaits) return this.finish(at, "usage_limited");
     // Reserve the busy session's idle promise now, without awaiting it. During
     // agent_settled isIdle() is already true and a new wait would resolve early.
-    this.quotaIdle = this.waitForQuotaIdle?.();
+    this.quotaIdle = this.waitForQuotaIdle?.(at.ctx);
     if (!this.quotaIdle) return this.finish(at, "usage_limited");
     goal.quotaWaits++;
     goal.nextRetryAt = Date.now() + goal.quotaBackoffSec * Math.min(4, goal.quotaWaits) * 1000;
@@ -1014,7 +1014,7 @@ export class GoalLoop implements LoopHost {
     else if (external) {
       this.deferredExternal = {
         goalId: at.goal.id, generation: this.state.goalGeneration, turn,
-        idle: this.deferredExternal?.idle ?? this.waitForQuotaIdle?.(),
+        idle: this.deferredExternal?.idle ?? this.waitForQuotaIdle?.(at.ctx),
       };
     }
     return external;
@@ -1186,6 +1186,7 @@ export class GoalLoop implements LoopHost {
   private registerSession(): void {
     const { pi } = this;
     pi.on("session_start", (event, ctx) => {
+      pruneOldMaskedLogs({ cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId() });
       if (typeof pi.registerVirtualModel === "function" && typeof ctx.modelRegistry?.find === "function") {
         syncVirtualModelsFromRegistry(pi, ctx.modelRegistry);
       }

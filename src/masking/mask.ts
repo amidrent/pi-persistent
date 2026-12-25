@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, type Stats, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionContext, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
@@ -9,28 +9,71 @@ import { MAX_MASKED_LOGS, MAX_MASKED_TOOL_CHARS, normalizeMaskedLogRef } from ".
 interface LogLocation { cwd: string; sessionId: string }
 interface Log { path?: string; error?: string }
 
+function safeSessionId(id: string): string {
+  return /^[a-z0-9_-]{1,128}$/i.test(id) ? id : createHash("sha256").update(id).digest("hex");
+}
+
+function logRoot(): string {
+  return path.join(realpathSync(os.tmpdir()), "pi-persistent-logs");
+}
+
+function insideWorkspace(cwd: string, dir: string): boolean {
+  const relative = path.relative(cwd, dir);
+  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+function privateDirectory(stat: Stats): boolean {
+  return stat.isDirectory() && !(stat.mode & 0o022) && (!process.getuid || stat.uid === process.getuid());
+}
+
 function ensurePrivateDirectory(dir: string): void {
   try {
     mkdirSync(dir, { mode: 0o700 });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
-  const stat = lstatSync(dir);
-  if (!stat.isDirectory() || (stat.mode & 0o022) || (process.getuid && stat.uid !== process.getuid())) {
-    throw new Error("Unsafe log directory");
+  if (!privateDirectory(lstatSync(dir))) throw new Error("Unsafe log directory");
+}
+
+export function pruneOldMaskedLogs(
+  location: LogLocation, options: { maxAgeMs?: number; now?: number; rootDir?: string } = {},
+): number {
+  try {
+    const root = options.rootDir === undefined ? logRoot() : path.resolve(options.rootDir);
+    const cwd = realpathSync(location.cwd);
+    if (!privateDirectory(lstatSync(root)) || realpathSync(root) !== root || insideWorkspace(cwd, root)) return 0;
+    const currentSafeId = safeSessionId(location.sessionId);
+    const cutoff = (options.now ?? Date.now()) - (options.maxAgeMs ?? 7 * 86_400_000);
+    let removed = 0;
+    for (const id of readdirSync(root)) {
+      if (id === currentSafeId) continue;
+      try {
+        const dir = path.join(root, id);
+        const stat = lstatSync(dir);
+        if (!privateDirectory(stat) || !(stat.mtimeMs < cutoff) || insideWorkspace(dir, cwd)) continue;
+        const expired = readdirSync(dir).every(name => {
+          const file = lstatSync(path.join(dir, name));
+          return file.isFile() && file.mtimeMs < cutoff;
+        });
+        if (!expired) continue;
+        rmSync(dir, { recursive: true, force: true });
+        removed++;
+      } catch {
+        // A busy or inaccessible session must not prevent cleanup of its siblings.
+      }
+    }
+    return removed;
+  } catch {
+    return 0;
   }
 }
 
 function saveLog(bytes: Buffer, location: LogLocation): Log {
   try {
-    const { sessionId } = location;
-    const safeId = /^[a-z0-9_-]{1,128}$/i.test(sessionId)
-      ? sessionId : createHash("sha256").update(sessionId).digest("hex");
     const cwd = realpathSync(location.cwd);
-    const root = path.join(realpathSync(os.tmpdir()), "pi-persistent-logs");
-    const dir = path.join(root, safeId);
-    const relative = path.relative(cwd, dir);
-    if (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) {
+    const root = logRoot();
+    const dir = path.join(root, safeSessionId(location.sessionId));
+    if (insideWorkspace(cwd, dir)) {
       return { error: "temporary directory inside workspace" };
     }
     ensurePrivateDirectory(root);

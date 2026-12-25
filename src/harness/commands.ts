@@ -236,7 +236,8 @@ const goalDescription = "Start, inspect, pause, resume, rotate or clear a verifi
 function bindGoalCommand(loop: LoopHost) {
   let wait: ExtensionCommandContext["waitForIdle"] | undefined;
   let acquiring = false;
-  loop.waitForQuotaIdle = () => {
+  loop.waitForQuotaIdle = ctx => {
+    if (ctx && "waitForIdle" in ctx && typeof ctx.waitForIdle === "function") return ctx.waitForIdle();
     // Tool-created and restored goals may never have seen a command context. Pi 1.10
     // dispatches registered commands synchronously before input handling, even while busy.
     // Only invoke our resolved command, never submit an unresolved prompt to the model.

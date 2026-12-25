@@ -250,6 +250,7 @@ test("wall deadlines include active milliseconds across pauses and never extend 
   assert.equal(effectiveVerifyDeadlineMs(goal, 1250), 3250);
   goal.wallBudgetSec = 3;
   state.transition("paused", 2751);
+  assert.equal(goal.timeUsedSeconds, 1);
   assert.equal(remainingWallMs(goal, 10_000), 1249);
   assert.equal(state.resume({}, 10_000), undefined);
   assert.equal(effectiveVerifyDeadlineMs(goal, 11_000), 11_249);
@@ -275,6 +276,7 @@ test("restore pauses active goals on resume without charging offline wall time",
     assert.ok(state.goalGeneration > before);
     assert.equal(activeWallSec(state.goal!, 14_461_000), 60, reason);
     assert.equal(state.goal?.wallPausedAccumMs, 60_000);
+    assert.equal(state.goal?.timeUsedSeconds, 60);
     assert.equal(state.goal?.updatedAt, 14_461_000);
     assert.equal(state.goal?.wallStartedAt, 14_461_000);
     const resumeGeneration = state.goalGeneration;

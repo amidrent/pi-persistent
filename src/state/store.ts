@@ -309,6 +309,7 @@ export class SessionState {
     const goal = this.goal;
     if (!goal || goal.status === status || goal.status === "complete") return;
     goal.wallPausedAccumMs = activeWallMs(goal, now);
+    goal.timeUsedSeconds = Math.floor(goal.wallPausedAccumMs / 1000);
     goal.wallStartedAt = now;
     goal.updatedAt = now;
     goal.status = status;

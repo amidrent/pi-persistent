@@ -31,6 +31,7 @@ export function renderCompactGoalContract(goal: GoalState, extras: ContractExtra
       recentTools: extras.recentTools?.length ? extras.recentTools : undefined,
     }),
     "Choose the next unfinished step. Check every required outcome against current evidence before calling update_goal with status complete.",
+    "Before calling update_goal with status complete, check git status and remove any temporary or scratch files you created.",
     "After compaction, re-read files and rerun relevant checks. If an external blocker or missing user decision prevents authorized progress, " +
       "call update_goal with status blocked and a concrete reason. Never use blocked for fixable test or build failures while authorized steps remain.",
     "</goal_contract>",

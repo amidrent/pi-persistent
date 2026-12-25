@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { maskText, maskToolResult } from "../src/masking/mask.ts";
+import { maskText, maskToolResult, pruneOldMaskedLogs } from "../src/masking/mask.ts";
 import { restoreFromBranch, SessionState } from "../src/state/store.ts";
 
 function fixture(t: TestContext) {
@@ -24,6 +26,73 @@ function fixture(t: TestContext) {
   const ctx = { cwd, sessionManager: { getSessionId: () => sessionId } } as ExtensionContext;
   return { tmp, cwd, sessionId, ctx };
 }
+
+test("pruning removes only expired private sessions, never following links or touching a single fresh file", t => {
+  const { tmp, cwd } = fixture(t);
+  const location = { cwd, sessionId: "../current" };
+  const current = maskText("x".repeat(2000), 512, location)!.logPath!;
+  const rootDir = path.join(tmp, "pi-persistent-logs");
+  const now = 1_700_000_000_000;
+  const cutoff = new Date(now - 7 * 86_400_000);
+  const old = new Date(cutoff.getTime() - 1000);
+  const age = (file: string) => utimesSync(file, old, old);
+  age(current);
+  age(path.dirname(current));
+  const outside = path.join(tmp, "outside");
+  mkdirSync(outside);
+  age(outside);
+  symlinkSync(outside, path.join(rootDir, "link"));
+  writeFileSync(path.join(rootDir, "loose.log"), "data");
+  for (const id of ["expired", "fresh", "nested", "unsafe", "redirected", "boundary"]) {
+    const dir = path.join(rootDir, id);
+    mkdirSync(dir, { mode: 0o700 });
+    const file = path.join(dir, "old.log");
+    writeFileSync(file, "old");
+    age(file);
+    if (id === "fresh") {
+      const newer = path.join(dir, "newer.log");
+      writeFileSync(newer, "fresh");
+      utimesSync(newer, cutoff, cutoff);
+    }
+    if (id === "unsafe") chmodSync(dir, 0o722);
+    if (id === "nested") mkdirSync(path.join(dir, "other"));
+    if (id === "redirected") symlinkSync(current, path.join(dir, "redirect"));
+    if (id === "boundary") utimesSync(dir, cutoff, cutoff);
+    else age(dir);
+  }
+  const before = readdirSync(rootDir);
+  assert.equal(pruneOldMaskedLogs(location, { rootDir, now }), 1);
+  assert.deepEqual(readdirSync(rootDir), before.filter(name => name !== "expired"));
+  assert.equal(pruneOldMaskedLogs(location, { rootDir, now }), 0);
+  assert.ok(existsSync(current) && existsSync(outside));
+  assert.ok(existsSync(path.join(rootDir, "fresh", "old.log")));
+});
+
+test("pruning fails closed on missing, redirected, writable, foreign or in-workspace roots", t => {
+  const location = fixture(t);
+  const rootDir = path.join(location.tmp, "logs");
+  const opts = { rootDir, maxAgeMs: 1000, now: Date.now() + 10_000 };
+  assert.equal(pruneOldMaskedLogs(location, opts), 0);
+  const dir = path.join(rootDir, "other");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const link = path.join(location.tmp, "redirect");
+  symlinkSync(rootDir, link);
+  assert.equal(pruneOldMaskedLogs(location, { ...opts, rootDir: link }), 0);
+  assert.equal(pruneOldMaskedLogs({ ...location, cwd: location.tmp }, opts), 0);
+  chmodSync(rootDir, 0o770);
+  assert.equal(pruneOldMaskedLogs(location, opts), 0);
+  chmodSync(rootDir, 0o700);
+  if (process.getuid) {
+    const uid = process.getuid();
+    const mock = t.mock.method(process as { getuid(): number }, "getuid", () => uid + 1);
+    assert.equal(pruneOldMaskedLogs(location, opts), 0);
+    mock.mock.mockImplementationOnce(() => uid);
+    assert.equal(pruneOldMaskedLogs(location, opts), 0);
+    mock.mock.restore();
+  }
+  assert.ok(existsSync(dir));
+  assert.equal(pruneOldMaskedLogs(location, opts), 1);
+});
 
 test("idle, paused, small and explicitly unmasked outputs do no I/O", t => {
   const location = fixture(t);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after, type TestContext } from "node:test";
@@ -290,6 +290,39 @@ async function orderedRunner(h: Host, handlers: Record<string, Handler>, first =
   return runner;
 }
 
+test("only session_start prunes expired logs, not tree navigation", t => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "session-logs-"));
+  const original = process.env.TMPDIR;
+  process.env.TMPDIR = tmp;
+  t.after(() => {
+    if (original === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = original;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  const dir = path.join(tmp, "pi-persistent-logs", "expired");
+  const age = () => { mkdirSync(dir, { recursive: true, mode: 0o700 }); utimesSync(dir, 1, 1); };
+  age();
+  const h = new Host(t);
+  assert.ok(!existsSync(dir));
+  age();
+  h.fire("session_tree");
+  assert.ok(existsSync(dir));
+  h.fire("session_start", { reason: "resume" });
+  assert.ok(!existsSync(dir));
+});
+
+test("busy contexts prefer their own waitForIdle method to a cached command or self-dispatch", async t => {
+  const h = new Host(t);
+  let calls = 0;
+  const ctx = Object.assign({ ...h.ctx }, {
+    async waitForIdle() { assert.equal(this, ctx); calls++; },
+  });
+  await h.loop.waitForQuotaIdle!(ctx);
+  await h.command("status");
+  await h.loop.waitForQuotaIdle!(ctx);
+  assert.equal(calls, 2);
+});
+
 test("idle parity, command dispatch, dynamic tool exposure and inherited status bar", async t => {
   const h = new Host(t);
   assert.equal(h.request(), undefined);
@@ -311,6 +344,7 @@ test("idle parity, command dispatch, dynamic tool exposure and inherited status 
   assert.deepEqual(h.active, ["read", "create_goal", "get_goal", "update_goal"]);
   assert.equal(h.sent.at(-1)?.triggerTurn, true);
   assert.match(h.sent.at(-1)!.message.content, /<goal_contract>/);
+  assert.match(h.sent.at(-1)!.message.content, /check git status and remove any temporary or scratch files you created/);
   await h.command("status");
   assert.match(h.notices.at(-1)!, /task.*\nWave/);
   await h.command("pause");
@@ -818,7 +852,10 @@ test("passive timer reserves busy-session idle and rechecks cancellation and gen
     const h = new Host(t);
     await h.command("--verify 'touch checked' task");
     const idle = latch();
-    const wait = t.mock.fn(() => idle.ready);
+    const wait = t.mock.fn((ctx?: ExtensionContext) => {
+      assert.equal(ctx, h.ctx);
+      return idle.ready;
+    });
     h.loop.waitForQuotaIdle = wait;
     const operation = t.mock.method(h.loop, "operation");
     h.idle = false;
