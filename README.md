@@ -227,7 +227,7 @@ The load check intentionally searches for a nonexistent model. The mutation runn
 
 ### CI and publishing
 
-CI checks pushes to `main` and pull requests on Node 22 with pinned peers, the compiled tests, extension load, mutation checks and a scan of all tracked files.
+On pushes to `main` and pull requests, CI runs typechecking, the compiled tests (including RPC) and the extension load check on Node 22 and 24 with both Pi 1.10.0 and the latest stable Pi from npm. Only Node 22 with Pi 1.10.0 runs mutation checks and scans all tracked files. Every Tuesday at 06:17 UTC, CI also checks the latest Pi on both Node versions.
 
 One-time npmjs.com setup: in the **`pi-persistent`** package settings, add a GitHub Actions trusted publisher with repository **`amidrent/pi-persistent`**, workflow filename **`release.yml`**, environment **(none)**. No registry token is needed.
 

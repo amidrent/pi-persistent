@@ -125,7 +125,7 @@ Both arms passed `shadow-relay` and the 6-hour `wal-recovery-ordering` (`10 × 9
    - `gemini-helium`: no public API list price (`N/A (sub)`).
 4. **Scope limits:**
    - **Sample size:** `n = 1` pass@1 per `(task, arm)` cell across 10 selected CPU-only tasks (`3h–24h`), not a full 63-task multi-seed Terminal-Bench leaderboard submission.
-   - **Compaction / multi-wave horizon:** Peak Pi context across all 10 tasks reached `149.5K` tokens (`0` native compactions and `0` wave rotations below the `600K` / `510K` thresholds). Consequently, these results measure **Layer 1 persistent reasoning depth and harness efficiency**, not `>600K` compaction survival or multi-wave `/goal` handoffs.
+   - **Compaction / multi-wave horizon:** Peak Pi context across all 10 tasks reached `149.5K` tokens (`0` native compactions and `0` wave rotations below the `600K` / `510K` thresholds). Consequently, these results measure **Layer 1 persistent reasoning depth and harness efficiency**, not `>600K` compaction survival or multi-wave `/goal` handoffs. Multi-wave handoff mechanics (`Wave 1 → Wave 2 → Wave 3` contract carry-over, masked-log retention, verification evidence updates, and Wave 3 verified completion) are instead covered by the automated 3-wave RPC horizon regression test in [`test/rpc-integration.test.ts`](../test/rpc-integration.test.ts) — a deterministic loopback Pi RPC durability proof, not a hosted `>600K`-token benchmark.
    - **Antigravity arm:** `AGY Neon` ran vanilla Antigravity CLI `1.6.1` (`--effort xhigh`) without an external goal supervisor, matching the standard Antigravity Terminal-Bench setup.
 
 ## Archive: Earlier `v1.0.0` Micro-Benchmark (`B1–B3`)

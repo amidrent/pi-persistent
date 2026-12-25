@@ -150,9 +150,9 @@ test("Pi JSONC preserves strings, strips the BOM, comments and trailing commas, 
   assert.deepEqual(load("openai-codex"), { ...stock, contextWindow: 1000000 });
 });
 
-test("custom Astra definitions replace earlier ones regardless of type; modelOverrides apply last", t => {
+test("custom Astra definitions replace earlier ones with implicit or explicit chat type; modelOverrides apply last", t => {
   const { configure, load } = profile(t);
-  for (const fields of [{}, { type: "text" }]) {
+  for (const fields of [{}, { type: "chat" }]) {
     configure({ models: [{ id, ...fields, contextWindow: 1000000 }] });
     assert.deepEqual(load(), { ...custom, contextWindow: 1000000 });
   }
@@ -202,7 +202,7 @@ test("agent directories support a bare tilde, home-relative paths and file URLs"
   assert.deepEqual(resolveVirtualModelLimits("openai", id, { agentDir: "~" }), custom);
   const dir = path.join(path.dirname(file), "agent profile");
   mkdirSync(dir);
-  writeFileSync(path.join(dir, "models.json"), JSON.stringify({ providers: { openai: { models: [{ id, type: "text" }] } } }));
+  writeFileSync(path.join(dir, "models.json"), JSON.stringify({ providers: { openai: { models: [{ id, type: "chat" }] } } }));
   for (const agentDir of ["~/agent profile", pathToFileURL(dir).href]) {
     assert.deepEqual(resolveVirtualModelLimits("openai", id, { agentDir }), custom);
   }

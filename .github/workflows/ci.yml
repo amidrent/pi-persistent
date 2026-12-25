@@ -4,31 +4,47 @@ name: CI
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 6 * * 2" # Tuesdays at 06:17 UTC
 
 permissions:
   contents: read
 
 jobs:
   test:
+    name: Node ${{ matrix.node }} / Pi ${{ matrix.pi }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+        pi: ${{ fromJSON(github.event_name == 'schedule' && '["latest"]' || '["1.10.0","latest"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
-      - name: Install pinned test matrix
-        run: >-
-          npm install --no-save --no-package-lock --include=dev
-          typescript@5.9.3 @types/node@22.19.19 @earendil-works/pi-coding-agent@1.10.0
-          @earendil-works/pi-agent-core@1.10.0 @earendil-works/pi-ai@1.10.0
-          @earendil-works/pi-tui@1.10.0 typebox@1.3.27
+          node-version: ${{ matrix.node }}
+      - name: Install matching Pi packages
+        env:
+          PI_VERSION: ${{ matrix.pi }}
+        run: |
+          if [[ "$PI_VERSION" == latest ]]; then
+            PI_VERSION=$(npm view @earendil-works/pi-coding-agent@latest version)
+          fi
+          echo "Testing Pi $PI_VERSION on $(node --version)"
+          npm install --no-save --no-package-lock --include=dev \
+            typescript@5.9.3 @types/node@22.19.19 typebox@1.3.27 \
+            "@earendil-works/pi-coding-agent@$PI_VERSION" "@earendil-works/pi-agent-core@$PI_VERSION" \
+            "@earendil-works/pi-ai@$PI_VERSION" "@earendil-works/pi-tui@$PI_VERSION"
       - run: npm run typecheck
       - run: npm test
       - run: npm run check
       - run: npm run test:mutants
+        if: matrix.node == 22 && matrix.pi == '1.10.0'
       - name: Check every tracked public file
+        if: matrix.node == 22 && matrix.pi == '1.10.0'
         shell: bash
         run: |
           set -euo pipefail

@@ -44,7 +44,7 @@ const mutants = [
     to: "details: { source: WAVE_SOURCE, version: 1 },",
   },
   {
-    id: "M6", file: "src/harness/loop.ts", test: "loop", name: "30 consecutive single-tool turns",
+    id: "M6", file: "src/harness/payload.ts", test: "loop", name: "30 consecutive single-tool turns",
     from: "goal.maxTurnsPerWave > 0 && goal.turnsInWave >= goal.maxTurnsPerWave",
     to: "goal.turnsInWave >= goal.maxTurnsPerWave",
   },
@@ -100,7 +100,7 @@ const mutants = [
     to: "const reason = Boolean(0) ? this.consumePendingBlock(goal) : undefined;",
   },
   {
-    id: "M16", file: "src/harness/loop.ts", test: "loop",
+    id: "M16", file: "src/harness/payload.ts", test: "loop",
     name: "auto context rotates at 44 MiB payload bytes even when token usage is unknown",
     from: "lastPayloadBytes !== null && lastPayloadBytes >= AUTO_WAVE_BYTE_THRESHOLD) return true;",
     to: "lastPayloadBytes !== null && lastPayloadBytes >= AUTO_WAVE_BYTE_THRESHOLD && Boolean(0)) return true;",
