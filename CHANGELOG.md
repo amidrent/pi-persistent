@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.0 — 2026-12-26
+
+- Add `/goal --escalate-persistent` to start eligible goals at the current effort and automatically escalate mid-conversation to goal-owned persistent reasoning (preserving the prompt cache prefix via positional `configuration_update`) after a failed verification or entry into wave 2+.
+- Add `update_goal({ status: "checkpoint", note })` (up to 2,048 characters) so agents can record proven progress, ruled-out hypotheses, and next steps across native compaction, reloads, and wave handoffs.
+- Add `--verify-all` to run all configured `--verify` commands in a single pass, reporting every failed command while retaining the first failure's exit code.
+- Add one-shot wave boundary recovery after non-auth/non-quota `session_compact_failed` events (preventing repeated failed-compaction summarizer spend and recovering once from overflow 400 symmetrically with HTTP 413 recovery).
+- Add configurable `piPersistent.persistentModels` allowlist in `settings.json` (exact IDs, `provider/id`, or trailing `*` prefixes) for future OpenAI Responses models.
+- Sync `timeUsedSeconds` on every state transition, prune other private session log directories older than 7 days on `session_start`, prefer direct `ctx.waitForIdle()` when exposed, remind agents to remove temporary scratch files before completion, clarify wave terminology and arbitrary POSIX shell verifiers in `README.md`, and expand mutation verification to 25/25 mutants.
+
 ## 1.2.3 — 2026-12-25
 
 - Expand CI compatibility testing to Node 22 and 24 crossed with Pi 1.10.0 and npm `latest`, plus a weekly Tuesday check on `latest`, and align custom `models.json` test fixtures with Pi's `chat` model type.
