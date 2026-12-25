@@ -4028,6 +4028,106 @@ test("auto context rotates at 44 MiB payload bytes even when token usage is unkn
   }
 });
 
+const failedCompact = { reason: "threshold", aborted: false, errorMessage: "Auto-compaction failed: empty summary" };
+
+test("auto-compaction failure only arms a clean wave at turn end or settlement", async t => {
+  for (const boundary of ["turn_end", "settlement"]) {
+    const h = new Host(t);
+    await h.command("--waves 0 task");
+    if (boundary === "turn_end") h.fire("turn_start");
+    else await h.turn();
+    const before = h.state.snapshot();
+    const count = h.branch.length;
+    const op = t.mock.method(h.loop, "operation");
+    for (let i = 0; i < 2; i++) assert.equal(h.fire("session_compact_failed", failedCompact), undefined);
+    assert.equal(h.state.forceWaveNextTurn, true);
+    assert.equal(op.mock.callCount(), 0);
+    assert.deepEqual(h.state.snapshot(), before);
+    assert.equal(h.branch.length, count);
+    assert.equal(h.sent.length, 1);
+    const result = boundary === "turn_end" ? await h.end(assistant()) : await h.settle();
+    assert.equal(result?.continue, true);
+    assert.equal(waveDraft(result)?.firstKeptEntryId, null);
+    assert.equal(snapshot(result).goal?.currentWave, 2);
+    assert.equal(h.state.forceWaveNextTurn, false);
+    assert.equal(waveDraft(await h.turn()), undefined);
+  }
+});
+
+test("auto-compaction failure recovers overflow once and blocks an immediate repeat even with unlimited waves", async t => {
+  for (const [status, retry] of [[400, 400], [200, 200], [400, 413], [413, 400]]) {
+    const h = new Host(t);
+    await h.command("--waves 0 task");
+    const error = status === 400 ? "invalid request" : status === 413 ? "Payload too large" : "Prompt too long";
+    await h.turn(assistant("", error), { status });
+    if (status !== 413) h.fire("session_compact_failed", { ...failedCompact, reason: "overflow" });
+    const first = await h.settle([upstream]);
+    assert.equal(first?.continue, true);
+    assert.deepEqual(first?.entries?.[0], upstream);
+    assert.equal(waveDraft(first)?.firstKeptEntryId, null);
+    assert.equal(h.goal.currentWave, 2);
+    await h.turn(assistant("", retry === 413 ? "Payload too large" : "maximum context exceeded"), { status: retry });
+    h.fire("session_compact_failed", failedCompact);
+    if (status !== 413) assert.equal(h.state.forceWaveNextTurn, false);
+    const repeat = await h.settle();
+    assert.equal(repeat?.continue, false);
+    assert.equal(waveDraft(repeat), undefined);
+    assert.equal(h.goal.currentWave, 2);
+    assert.equal(h.goal.status, "blocked");
+    assert.match(h.goal.blocker!, retry === 413 ? /payload too large/ : /context overflow.*\/compact.*\/goal resume/i);
+  }
+});
+
+test("auto-compaction failure ignores manual, aborted, inactive, disabled, permanent and quota cases", async t => {
+  for (const mode of ["idle", "paused", "disabled", "aborted", "manual", "401 Unauthorized", "HTTP 403",
+    "invalid_request_error", "429 rate limit", "insufficient_quota", "Monthly usage limit reached", "503 unavailable"]) {
+    const h = new Host(t);
+    if (mode !== "idle") await h.command(mode === "disabled" ? "--no-waves task" : "task");
+    if (mode === "paused") await h.command("pause");
+    h.fire("session_compact_failed", {
+      reason: mode === "manual" ? "manual" : "threshold", aborted: mode === "aborted",
+      errorMessage: "Auto-compaction failed: " + mode,
+    });
+    assert.equal(h.state.forceWaveNextTurn, false, mode);
+    assert.equal(waveDraft(await h.turn(assistant("", "context overflow"), { status: 400 })), undefined, mode);
+    assert.equal(waveDraft(await h.settle()), undefined, mode);
+  }
+});
+
+test("auto-compaction failure respects competing compactions, wave limits and recovery resets", async t => {
+  for (const mode of ["competing", "cap", "completed", "compact", "replace"]) {
+    const h = new Host(t);
+    await h.command(mode === "cap" ? "--waves 1 task" : "task");
+    h.fire("session_compact_failed", failedCompact);
+    if (mode === "completed") {
+      await h.turn(assistant("", "context overflow"), { status: 400 });
+      assert.ok(waveDraft(await h.settle()));
+      assert.equal(waveDraft(await h.turn()), undefined);
+      h.fire("session_compact_failed", failedCompact);
+      assert.equal(h.state.forceWaveNextTurn, true);
+      assert.ok(waveDraft(await h.turn()));
+    }
+    if (mode === "compact") {
+      h.fire("session_compact", { fromExtension: false });
+      assert.equal(h.state.forceWaveNextTurn, false);
+    }
+    if (mode === "replace") await h.command("--replace new");
+    await h.turn(assistant("", "context overflow"), { status: 400 });
+    const result = await h.settle(mode === "competing" ? [compaction] : []);
+    assert.equal(result?.continue, false, mode);
+    assert.deepEqual(result?.entries?.filter(e => e.type === "compaction"), mode === "competing" ? [compaction] : [], mode);
+    assert.equal(h.goal.status, mode === "cap" ? "budget_limited" : "blocked", mode);
+    if (mode === "cap") assert.equal(h.goal.budgetExceededReason, "max_waves");
+    if (mode === "competing") assert.deepEqual(result?.entries?.[0], compaction);
+  }
+  const manual = new Host(t);
+  await manual.command("task");
+  await manual.command("wave");
+  manual.fire("session_compact_failed", failedCompact);
+  manual.fire("session_compact", { fromExtension: false });
+  assert.ok(waveDraft(await manual.turn()), "successful compaction must not cancel a prior /goal wave");
+});
+
 test("HTTP 413 rotates one fresh wave, blocks on immediate repeat and resets after a completed turn", async t => {
   const tooLarge = "Provider API error (413): payload too large";
   for (const waves of ["", "--waves 0"]) {

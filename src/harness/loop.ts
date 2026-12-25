@@ -99,6 +99,7 @@ export class GoalLoop implements LoopHost {
   private lastPayloadBytes: number | null = null;
   private warnedPayloadWindowKey: string | null = null;
   private payloadRecoveryPending: (GoalStart & { wave: number }) | null = null;
+  private compactFailRecovery: (GoalStart & { wave: number; rotated: boolean; ownsForce?: boolean }) | null = null;
   private customFooterToken: symbol | null = null;
   private unmountingFooter = false;
   private footerSuperseded = false;
@@ -172,6 +173,7 @@ export class GoalLoop implements LoopHost {
     this.hadToolWorkInRun = false;
     this.idleProseStreak = 0;
     this.payloadRecoveryPending = null;
+    this.compactFailRecovery = null;
   }
 
   private syncGeneration(): void {
@@ -590,7 +592,14 @@ export class GoalLoop implements LoopHost {
     }
   }
 
+  private compactFailureFor(goal: GoalState) {
+    const pending = this.compactFailRecovery;
+    return pending?.wave === goal.currentWave && this.matchesGoal(goal, pending) ? pending : null;
+  }
+
   private compact(ctx: Ctx, fromExtension: boolean): void {
+    if (this.state.goal && this.compactFailureFor(this.state.goal)?.ownsForce) this.state.forceWaveNextTurn = false;
+    this.compactFailRecovery = null;
     this.wire.reset();
     this.lastPayloadBytes = null;
     this.warnedPayloadWindowKey = null;
@@ -793,9 +802,9 @@ export class GoalLoop implements LoopHost {
     this.lastTurn = { id: event.messageEntryId, message: event.message, requestSeq: this.wire.lastRequestMeta?.requestSeq };
     const goal = this.state.goal;
     if (!this.chargeable(goal, event)) return undefined;
-    if (event.outcome === "completed" && this.payloadRecoveryPending !== null &&
-        this.matchesGoal(goal, this.payloadRecoveryPending)) {
-      this.payloadRecoveryPending = null;
+    if (event.outcome === "completed") {
+      this.compactFailRecovery = null;
+      if (this.payloadRecoveryPending && this.matchesGoal(goal, this.payloadRecoveryPending)) this.payloadRecoveryPending = null;
     }
     this.trackToolWork(event, ctx);
     goal.tokensUsed += tokenDeltaFromUsage(event.message.usage);
@@ -897,12 +906,17 @@ export class GoalLoop implements LoopHost {
       return this.finish(at);
     }
     const error = this.lastTurn?.message.errorMessage || turn?.message.errorMessage || "Unknown provider failure";
-    if (isPayloadTooLarge(this.lastStatus, error)) {
+    const recovery = this.compactFailureFor(goal);
+    const canRotate = !goal.wavesDisabled && !event.entries.some(entry => entry.type === "compaction");
+    const overflow = recovery && canRotate &&
+      (this.lastStatus === 400 || /context|overflow|too long|maximum context|exceeds/i.test(error));
+    const payloadTooLarge = isPayloadTooLarge(this.lastStatus, error);
+    if (overflow || payloadTooLarge) {
+      // Share the one-shot limit so alternating overflow and HTTP 413 cannot spin.
       const alreadyRecovered = this.payloadRecoveryPending !== null &&
         this.matchesGoal(goal, this.payloadRecoveryPending) && goal.currentWave === this.payloadRecoveryPending.wave;
-      const canRotate = !goal.wavesDisabled && !alreadyRecovered &&
-        !event.entries.some(entry => entry.type === "compaction");
-      if (!canRotate) {
+      if (!canRotate || alreadyRecovered || recovery?.rotated) {
+        if (overflow) return this.block(at, "Context overflow persisted after a fresh wave. Run /compact, then /goal resume.");
         return this.block(at, "Provider request exceeded byte-size limit (payload too large). Native compaction may " +
           "retain recent images; run /goal resume then /goal wave (or /compact, then /goal resume).");
       }
@@ -911,9 +925,9 @@ export class GoalLoop implements LoopHost {
       if (!rotated) return undefined;
       if (rotated.continue === true && this.state.goalGeneration === startGen &&
           this.state.goal === goal && goal.status === "active") {
-        this.payloadRecoveryPending = {
-          goalId: goal.id, generation: this.state.goalGeneration, wave: goal.currentWave,
-        };
+        const next = { goalId: goal.id, generation: goal.generation, wave: goal.currentWave };
+        if (recovery) this.compactFailRecovery = { ...next, rotated: true };
+        if (payloadTooLarge) this.payloadRecoveryPending = next;
       }
       return rotated;
     }
@@ -1240,7 +1254,18 @@ export class GoalLoop implements LoopHost {
       this.unsubscribe = undefined;
     });
     pi.on("session_before_compact", (event, ctx) => this.beforeCompact(event, ctx));
-    pi.on("session_compact_failed", () => { this.preparedCompaction = undefined; });
+    pi.on("session_compact_failed", event => {
+      this.preparedCompaction = undefined;
+      const goal = this.state.goal;
+      if (event.aborted || event.reason === "manual" || !this.goalActiveForCurrentRun(goal) ||
+          goal.wavesDisabled || this.compactFailureFor(goal)) return;
+      const err = (event.errorMessage ?? "").replace(/^(?:Auto-compaction|Context overflow recovery) failed:\s*/i, "");
+      if (permanentErrors.some(pattern => pattern.test(err)) || rateLimited(null, err) || isHardQuotaExhaustion(err)) return;
+      // Pi can still be preparing a request. Only a boundary may commit a wave.
+      this.compactFailRecovery = { goalId: goal.id, generation: goal.generation, wave: goal.currentWave,
+        rotated: false, ownsForce: !this.state.forceWaveNextTurn };
+      this.state.forceWaveNextTurn = true;
+    });
     pi.on("session_compact", (event, ctx) => this.compact(ctx, event.fromExtension));
     pi.on("context", (event, ctx) => this.context(event, ctx));
     pi.on("context_with_system", ({ messages }) => this.alignGuard(messages));
