@@ -465,7 +465,7 @@ function directOptions(root: string, baseUrl: string, extra?: Observer | "codemo
   return { args: extensionArgs(root, extra), sessionFile };
 }
 
-async function fixture(t: TestContext, direct = false, extra?: Observer | "codemode") {
+async function fixture(t: TestContext, direct = false, extra?: Observer | "codemode" | "allowlist") {
   const { root, profile, cwd, env, run } = sandbox();
   const local = new LocalResponses();
   let rpc: Rpc | undefined;
@@ -479,17 +479,22 @@ async function fixture(t: TestContext, direct = false, extra?: Observer | "codem
     }
   });
   const baseUrl = await local.start();
-  if (direct) {
+  if (direct && extra !== "allowlist") {
     rpc = new Rpc(cwd, env, local, directOptions(root, baseUrl, extra));
     return rpc;
   }
   const models = [{ id: physical, reasoning: true, contextWindow: 128000,
     compat: { supportsMidConvoEffort: true, supportsMidConvoSystemMessages: true } }];
+  const settings: Json = { retry: { enabled: false } };
+  if (extra === "allowlist") {
+    models.push({ ...models[0], id: "lab-series-1" }, { ...models[0], id: "unlisted" });
+    settings.piPersistent = { persistentModels: ["OPENAI/lab-series-*"] };
+  }
   const provider = { api: "openai-responses", apiKey: "local-only", baseUrl, models };
   writeFileSync(path.join(profile, "models.json"), JSON.stringify({ providers: {
     openai: provider, "openai-codex": { ...provider, api: "openai-codex-responses" },
   } }));
-  writeFileSync(path.join(profile, "settings.json"), JSON.stringify({ retry: { enabled: false } }));
+  writeFileSync(path.join(profile, "settings.json"), JSON.stringify(settings));
   // Exercise the distribution without local node_modules or a developer profile.
   const pkg = path.join(root, "package");
   mkdirSync(pkg);
@@ -571,7 +576,12 @@ async function compactActiveGoal(rpc: Rpc) {
   const id = await rpc.sessionId();
   await rpc.run("earlier user history " + "background ".repeat(150), ["text"]);
   writeFileSync(path.join(rpc.cwd, "evidence.txt"), "retained evidence");
-  await rpc.run("/goal --no-progress 1 --verify false inspect evidence", ["read", "text"]);
+  const note = "Read evidence; rule out missing input next.";
+  await rpc.run("/goal --no-progress 1 --verify false inspect evidence", [[
+    { name: "read", input: { path: "evidence.txt" } },
+    { name: "update_goal", input: { status: "checkpoint", note } },
+  ], "text"]);
+  assert.equal(rpc.state.goal?.handoffNote, note);
   assert.equal(rpc.state.goal?.status, "blocked");
   const baseline = rpc.state.goal?.initialWorkspaceFp;
   assert.ok(typeof baseline === "string");
@@ -602,7 +612,8 @@ async function compactActiveGoal(rpc: Rpc) {
   assert.equal(data.compactionId, compaction.id);
   // The activity index belongs to the frozen anchor, not the resume trigger.
   assert.match(data.content, /"recentTools":\[\{"tool":"read".*"status":"ok"/);
-  return { id, frozen: data.content, baseline };
+  assert.ok(data.content.includes(`"handoffNote":${JSON.stringify(note)}`));
+  return { id, frozen: data.content, baseline, note };
 }
 
 function assertFrozenPayload(body: Body, frozen: string, trigger: string) {
@@ -619,7 +630,7 @@ function assertFrozenPayload(body: Body, frozen: string, trigger: string) {
 for (const mode of ["reload", "paused restart", "active restart"]) {
   test(`RPC native compact restores exactly one frozen contract after ${mode}`, async t => {
     const rpc = await fixture(t, true, "persistence");
-    const { id, frozen, baseline } = await compactActiveGoal(rpc);
+    const { id, frozen, baseline, note } = await compactActiveGoal(rpc);
     if (mode === "reload") {
       await rpc.command("/reload");
       assert.ok(rpc.notices.includes("started: reload"));
@@ -656,6 +667,7 @@ for (const mode of ["reload", "paused restart", "active restart"]) {
       isRecord(e.details) && e.details.kind === "resumed").at(-1);
     assert.ok(typeof resume?.content === "string" && !resume.content.includes('"recentTools"'));
     assertFrozenPayload(requests[0], frozen, String(resume?.content));
+    assert.equal(rpc.state.goal?.handoffNote, note);
     assert.equal(rpc.state.goal?.status, "blocked");
     assert.equal(rpc.state.goal?.initialWorkspaceFp, baseline);
   });
@@ -709,6 +721,62 @@ test("Pi RPC /persist on emits pi-persistent setStatus retaining Persistent", as
     event.statusKey === "pi-persistent");
   assert.ok(updates.length > 0, JSON.stringify(rpc.events.slice(-12)));
   assert.ok(updates.some(event => event.statusText === "Persistent"), JSON.stringify(updates));
+  rpc.checkClean();
+});
+
+test("installed Pi RPC honors the model allowlist and verify-all without opting in other Responses IDs", async t => {
+  const rpc = await fixture(t, false, "allowlist");
+  await rpc.call("set_model", { provider: "openai", modelId: "lab-series-1" });
+  await rpc.command("/persist on");
+  assert.match(rpc.notices.at(-1)!, /Persistent on \(manual\) · sk-api/);
+  const requests = await rpc.run(
+    "/goal --verify-all --no-progress 1 --verify 'exit 5' --verify 'echo ran > later' --verify 'exit 7' task", ["text"]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].model, "lab-series-1");
+  assert.ok(requests[0].input.some(item => item.type === "configuration_update" && isRecord(item.reasoning) &&
+    item.reasoning.effort === "disabled"));
+  assert.match(JSON.stringify(requests[0].input), /<persistent_mode>/);
+  assert.equal(readFileSync(path.join(rpc.cwd, "later"), "utf8"), "ran\n");
+  assert.equal(rpc.state.goal?.verifyAll, true);
+  assert.equal(rpc.state.goal?.status, "blocked");
+  assert.equal(rpc.state.goal?.lastVerifyExitCode, 5);
+  assert.match(rpc.state.goal!.lastVerifySummary!, /^Command 1 failed.*code 5.*\nCommand 3 failed.*code 7/);
+  await rpc.call("set_model", { provider: "openai", modelId: "unlisted" });
+  const [other] = await rpc.run("ordinary", ["text"]);
+  assert.equal(other.model, "unlisted");
+  assert.doesNotMatch(JSON.stringify(other.input), /<persistent_mode>|"effort":"disabled"/);
+  rpc.checkClean();
+});
+
+test("Pi RPC escalates high to disabled mid-conversation on failure and preserves the EffortLedger baseline", async t => {
+  const rpc = await fixture(t);
+  const verify = "if test -f first; then touch checked; else touch first; exit 1; fi";
+  const requests = await rpc.run(`/goal --escalate-persistent --verify '${verify}' fix`, ["text", "text"]);
+  assert.equal(requests.length, 2);
+  const [first, second] = requests;
+  // Pi 1.10 OpenAI pins medium on the envelope and selects high positionally.
+  const baseline = first.reasoning?.effort;
+  assert.ok(baseline === "medium" || baseline === "high");
+  const history = first.input.filter(item => item.type === "configuration_update");
+  const high = { type: "configuration_update", reasoning: { effort: "high" } };
+  assert.deepEqual(history, baseline === "medium" ? [high] : []);
+  assert.doesNotMatch(JSON.stringify(first.input), /<persistent_mode>/);
+  assert.equal(second.reasoning?.effort, baseline);
+  assert.deepEqual(second.input.slice(0, first.input.length), first.input);
+  const boundary = second.input.length - 2;
+  assert.ok(boundary > first.input.length);
+  assert.match(JSON.stringify(second.input.slice(first.input.length, boundary)), /Command 1 failed/);
+  assert.deepEqual(second.input[boundary], { type: "configuration_update", reasoning: { effort: "disabled" } });
+  assert.match(String(second.input.at(-1)?.content), /<persistent_mode>/);
+  assert.equal(rpc.notices.filter(n => n.includes("Escalated goal to persistent reasoning (verification failed)")).length, 1);
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.equal(rpc.state.persistent.enabled, false);
+  await rpc.command("/persist status");
+  assert.ok(rpc.notices.at(-1)!.includes(`Ledger ${baseline} · ${history.length + 1} updates`));
+  const [ordinary] = await rpc.run("ordinary follow-up", ["text"]);
+  assert.equal(ordinary.reasoning?.effort, baseline);
+  assert.deepEqual(ordinary.input[boundary], second.input[boundary]);
+  assert.deepEqual(ordinary.input.at(-2), high);
   rpc.checkClean();
 });
 
@@ -1442,6 +1510,29 @@ test("RPC 5 MiB binary edit completes a verified goal without unprovenPass", asy
   assert.equal(rpc.state.goal?.lastVerifyStatus, "pass");
   assert.doesNotMatch(String(rpc.state.goal?.lastVerifySummary ?? ""), /no workspace or deliverable change/);
   assert.equal(rpc.state.goal?.initialWorkspaceFpVersion, 2);
+  rpc.checkClean();
+});
+
+test("RPC checkpoint survives wave rotation in the compacted request and persisted snapshot", async t => {
+  const rpc = await fixture(t, true);
+  const note = "Parser proven; next check rendering.";
+  const requests = await rpc.run("/goal --waves 2 --wave-turns 1 work", [
+    { name: "update_goal", input: { status: "checkpoint", note: "  " + note + "  " } },
+    "complete", "text",
+  ]);
+  assert.equal(requests.length, 3);
+  const handoff = requests[1].input.map(inputText).join("\n");
+  assert.match(handoff, /Goal handoff for wave 2/);
+  assert.ok(handoff.includes(`"handoffNote":${JSON.stringify(note)}`));
+  const wave = (await rpc.entries()).find(entry => entry.type === "compaction");
+  assert.ok(isRecord(wave?.details) && wave.details.source === WAVE_SOURCE);
+  const snapshot = wave.details.snapshot as PersistedSnapshot;
+  assert.equal(snapshot.goal?.handoffNote, note);
+  assert.equal(snapshot.goal?.status, "active");
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.equal(rpc.state.goal?.handoffNote, note);
+  await rpc.command("/goal status");
+  assert.ok(rpc.notices.at(-1)?.includes("Checkpoint · " + note));
   rpc.checkClean();
 });
 

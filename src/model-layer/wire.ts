@@ -1,4 +1,4 @@
-import { clampThinkingLevel, getSupportedThinkingLevels, type Model } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRecord, type PersistentState } from "../types.ts";
 import { anchorDigest, PersistentControls } from "./controls.ts";
@@ -34,10 +34,26 @@ function validBody(payload: unknown): payload is Body {
     && (payload.tools == null || Array.isArray(payload.tools));
 }
 
-export function resolveRoute(ctx: ModelContext, allOpenAI = false): RouteInfo | undefined {
+export function matchesPersistentModel(model: Pick<Model<Api>, "provider" | "id">, patterns: readonly string[]): boolean {
+  if (!patterns.length) return false;
+  const id = model.id.toLowerCase();
+  const qualified = `${model.provider.toLowerCase()}/${id}`;
+  return patterns.some(pattern => {
+    const value = pattern.toLowerCase();
+    const target = value.includes("/") ? qualified : id;
+    const star = value.indexOf("*");
+    if (star === -1) return target === value;
+    return star > 0 && star === value.length - 1 && target.startsWith(value.slice(0, star));
+  });
+}
+
+export function resolveRoute(
+  ctx: ModelContext, allOpenAI = false, extraPatterns: readonly string[] = [],
+): RouteInfo | undefined {
   const model = resolvePhysicalModel(ctx);
   if (!model || (model.api !== "openai-responses" && model.api !== "openai-codex-responses")) return undefined;
-  if (!allOpenAI && !/^gpt-6\.3-astra(?:$|[-:])/i.test(model.id)) return undefined;
+  const eligible = allOpenAI || /^gpt-6\.3-astra(?:$|[-:])/i.test(model.id) || matchesPersistentModel(model, extraPatterns);
+  if (!eligible) return undefined;
   const isOAuth = ctx.modelRegistry.isUsingOAuth(model);
   const physical = model as Model<Route>;
   const supportsConfigUpdate = physical.compat?.supportsMidConvoEffort === true &&
@@ -214,8 +230,8 @@ export class WireAdapter {
     return !this.controls.activeWindow && this.ledger.baseline === null;
   }
 
-  private routeFor(payload: Body, ctx: ModelContext): RouteInfo | undefined {
-    const route = resolveRoute(ctx, this.allOpenAI);
+  private routeFor(payload: Body, ctx: ModelContext, extraPatterns: readonly string[]): RouteInfo | undefined {
+    const route = resolveRoute(ctx, this.allOpenAI, extraPatterns);
     if (!route || (payload.model && payload.model !== route.model.id)) return undefined;
     const { model, isOAuth } = route;
     const key = `${model.provider}/${model.id}/${model.api}/${isOAuth}`;
@@ -224,12 +240,14 @@ export class WireAdapter {
     return route;
   }
 
-  prepare(payload: unknown, ctx: ModelContext, persistent: PersistentState, now = Date.now()): Body | undefined {
+  prepare(
+    payload: unknown, ctx: ModelContext, persistent: PersistentState, now = Date.now(), extraPatterns: readonly string[] = [],
+  ): Body | undefined {
     this.requestSeq++;
     this.lastRequestMeta = null;
     if (!persistent.enabled && this.untouched) return undefined;
     if (!validBody(payload)) return undefined;
-    const route = this.routeFor(payload, ctx);
+    const route = this.routeFor(payload, ctx, extraPatterns);
     if (!route) return undefined;
     const { model, isOAuth } = route;
     const mode = effectiveMode(persistent, route);

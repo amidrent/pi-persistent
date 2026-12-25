@@ -282,6 +282,91 @@ test("all commands must succeed and stop at the first failure, with exact comman
   assert.equal(signalled.signal, "SIGTERM");
 });
 
+test("verify-all runs in order, keeps the first failure and reports only failed commands plus artifact issues", async t => {
+  const { cwd, file } = workspace(t);
+  const cmds = ["echo start", "echo one >&2; exit 7", "echo ok > report", "kill -TERM $$", "exit 9", "echo end"];
+  const result = await runVerification({ ...config(cmds, ["report", "missing"]), verifyAll: true }, cwd);
+  assert.equal(result.passed, false);
+  assert.equal(result.failedCommandIndex, 1);
+  assert.equal(result.failedCommand, cmds[1]);
+  assert.equal(result.exitCode, 7);
+  assert.equal(result.signal, null);
+  assert.equal(result.spawnError, null);
+  assert.equal(result.output, "start\none\nend\n");
+  assert.equal(readFileSync(file("report"), "utf8"), "ok\n");
+  assert.deepEqual(result.summary.split("\n"), [
+    'Command 2 failed. Exited with code 7. Ran "echo one >&2; exit 7".',
+    'Command 4 failed. Killed by SIGTERM. Ran "kill -TERM $$".',
+    'Command 5 failed. Exited with code 9. Ran "exit 9".',
+    "Missing (deliverable missing)",
+  ]);
+  const signalled = await runVerification({ ...config(["kill -TERM $$", "true", "exit 2"]), verifyAll: true }, cwd);
+  assert.equal(signalled.signal, "SIGTERM");
+  assert.equal(signalled.failedCommandIndex, 0);
+  assert.equal(signalled.exitCode, 1);
+  assert.doesNotMatch(signalled.summary, /Command 2/);
+  assert.match(signalled.summary, /Command 3 failed\. Exited with code 2/);
+  const ok = await runVerification({ ...config(["true", "true"]), verifyAll: true }, cwd);
+  assert.equal(ok.passed, true);
+  assert.equal(ok.exitCode, 0);
+});
+
+test("verify-all separates a later shell spawn error from the first exit code", async t => {
+  const { cwd } = workspace(t);
+  // Only the first spawn can find this shell; the shim moves itself out of PATH.
+  createExecutableShim(t, "sh", '#!/bin/sh\n/bin/mv "$0" "$0.used" || exit 99\nexec /bin/sh "$@"\n');
+  process.env.PATH = process.env.PATH!.split(path.delimiter)[0];
+  const result = await runVerification({ ...config(["exit 23", "true", "false"]), verifyAll: true }, cwd);
+  assert.equal(result.failedCommandIndex, 0);
+  assert.equal(result.failedCommand, "exit 23");
+  assert.equal(result.exitCode, 23);
+  assert.equal(result.spawnError, null);
+  assert.match(result.summary, /^Command 1 failed\. Exited with code 23.*\nCommand 2 failed\. Failed to start shell.*\nCommand 3 failed\. Failed to start shell/);
+  const absent = await runVerification({ ...config(["true", "true"]), verifyAll: true }, cwd);
+  assert.equal(absent.exitCode, 127);
+  assert.equal(absent.failedCommandIndex, 0);
+  assert.match(absent.spawnError!, /ENOENT/);
+});
+
+test("verify-all stops on timeout or cancellation after a prior failure without losing its diagnostics", async t => {
+  for (const abort of [true, false]) {
+    const { cwd, file } = workspace(t);
+    const controller = new AbortController();
+    const commands = ["exit 6", "echo $$ > running; exec sleep 30", "touch late"];
+    const running = runVerification({ ...config(commands, [], abort ? 10 : 1), verifyAll: true }, cwd,
+      { signal: controller.signal });
+    if (abort) {
+      for (let i = 0; i < 300 && !existsSync(file("running")); i++) await delay(10);
+      controller.abort();
+    }
+    const result = await running;
+    assert.equal(result.cancelled, abort);
+    assert.equal(result.timedOut, !abort);
+    assert.equal(result.failedCommandIndex, 0);
+    assert.equal(result.exitCode, 6);
+    assert.equal(result.signal, null);
+    assert.match(result.summary, /^Command 1 failed\. Exited with code 6.*\nCommand 2 failed\. Verification (cancelled|timed out)/);
+    assert.equal(existsSync(file("late")), false);
+    assertGone(file("running"));
+  }
+});
+
+test("verify-all treats unconfirmed process cleanup as fatal even when the shell exited successfully", async t => {
+  const { cwd, file } = workspace(t);
+  const kill = process.kill;
+  let groups = 0;
+  t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+    if (pid < 0 && signal === "SIGTERM" && ++groups === 2) throw new Error("cleanup denied");
+    return kill(pid, signal);
+  });
+  const result = await runVerification({ ...config(["exit 4", "true", "touch late"]), verifyAll: true }, cwd);
+  assert.equal(result.exitCode, 4);
+  assert.equal(result.failedCommandIndex, 0);
+  assert.equal(result.cleanupErr, "Process group cleanup failed (cleanup denied)");
+  assert.match(result.summary, /Command 2 failed\. Process group cleanup failed/);
+  assert.equal(existsSync(file("late")), false);
+});
+
 test("a long verification timeout is not truncated to a one-millisecond Node timer", async t => {
   const { cwd } = workspace(t);
   const long = await runVerification(config(["sleep 0.05"], [], 90 * 86400), cwd);
@@ -488,6 +573,40 @@ test("native abort interrupts an in-flight verification process group", async t 
   assert.equal(result.cleanupErr, null);
   assert.equal(result.cancelled, true);
   assertGone(file("child"));
+});
+
+test("a cached pass is rerun when the post-reuse probe observes changed workspace bytes", async t => {
+  const { cwd, file, git, write } = workspace(t);
+  git("init", "--quiet");
+  write("result", "good\n");
+  const checks = config(["echo ran >> ../runs; grep -qx good result"]);
+  const initial = await runVerification(checks, cwd);
+  assert.ok(initial.passed && initial.postFp.complete);
+  const goal = new SessionState().create({ objective: "check", config: checks });
+  goal.lastVerifyStatus = "pass";
+  goal.lastWorkspaceFpComplete = true;
+  goal.lastWorkspaceFp = goal.verifiedCompleteFp = initial.postFp.fp;
+  goal.verifiedCompleteGen = goal.generation;
+  // Count only the first Git call in each fingerprint. Markers live outside the workspace.
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  createExecutableShim(t, "git", `#!/bin/sh
+case "$*" in
+  *"rev-parse --show-toplevel")
+    echo probe >> ../probes
+    if [ "$(wc -l < ../probes)" -eq 2 ]; then echo bad > result; fi
+    ;;
+esac
+exec ${JSON.stringify(realGit)} "$@"
+`);
+  const rerun = await runVerification(checks, cwd, { cache: goal });
+  assert.equal(rerun.cached, false);
+  assert.equal(rerun.passed, false);
+  assert.equal(rerun.failedCommandIndex, 0);
+  assert.ok(rerun.preFp.complete && rerun.postFp.complete);
+  assert.notEqual(rerun.preFp.fp, initial.postFp.fp);
+  assert.equal(rerun.preFp.fp, rerun.postFp.fp);
+  assert.equal(readFileSync(file("../probes"), "utf8"), "probe\n".repeat(4));
+  assert.equal(readFileSync(file("../runs"), "utf8"), "ran\nran\n");
 });
 
 test("both success and failure shortcuts require complete matching fingerprints", async t => {

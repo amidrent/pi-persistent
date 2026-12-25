@@ -16,6 +16,7 @@ export interface PersistentState {
 }
 
 export interface VerificationConfig {
+  verifyAll?: boolean;
   verifyCmds: string[];
   deliverables: string[];
   verifyTimeoutSec: number;
@@ -35,6 +36,7 @@ export interface Limits {
 }
 
 export interface GoalConfig extends VerificationConfig, Limits {
+  escalatePersistent?: boolean;
   maxTurnsPerWave: number;
   waveContextPct: WaveContext;
   maxNoProgress: number;
@@ -56,6 +58,7 @@ export interface GoalState extends GoalConfig {
   objective: string;
   status: GoalStatus;
   persistentLinked: boolean;
+  handoffNote?: string | null;
   createdAt: number;
   updatedAt: number;
   completedAt: number | null;
@@ -112,6 +115,7 @@ export interface PersistedSnapshot {
 export interface GoalRequest {
   objective: string;
   persistent?: boolean;
+  escalatePersistent?: boolean;
   replace?: boolean;
   config: Partial<GoalConfig>;
 }

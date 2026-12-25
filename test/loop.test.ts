@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after, type TestContext } from "node:test";
@@ -290,6 +290,69 @@ async function orderedRunner(h: Host, handlers: Record<string, Handler>, first =
   return runner;
 }
 
+test("only session_start prunes expired logs, not tree navigation", t => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "session-logs-"));
+  const original = process.env.TMPDIR;
+  process.env.TMPDIR = tmp;
+  t.after(() => {
+    if (original === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = original;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  const dir = path.join(tmp, "pi-persistent-logs", "expired");
+  const age = () => { mkdirSync(dir, { recursive: true, mode: 0o700 }); utimesSync(dir, 1, 1); };
+  age();
+  const h = new Host(t);
+  assert.ok(!existsSync(dir));
+  age();
+  h.fire("session_tree");
+  assert.ok(existsSync(dir));
+  h.fire("session_start", { reason: "resume" });
+  assert.ok(!existsSync(dir));
+});
+
+test("busy contexts prefer their own waitForIdle method to a cached command or self-dispatch", async t => {
+  const h = new Host(t);
+  let calls = 0;
+  const ctx = Object.assign({ ...h.ctx }, {
+    async waitForIdle() { assert.equal(this, ctx); calls++; },
+  });
+  await h.loop.waitForQuotaIdle!(ctx);
+  await h.command("status");
+  await h.loop.waitForQuotaIdle!(ctx);
+  assert.equal(calls, 2);
+});
+
+test("quota retry uses the live context method and older contexts still acquire command idle once", async t => {
+  const h = new Host(t);
+  await h.command("task");
+  const live = t.mock.fn(async () => {});
+  Object.assign(h.ctx, { waitForIdle: live });
+  await h.turn(assistant("", "rate_limit"), { status: 429 });
+  await h.settle();
+  assert.equal(live.mock.callCount(), 1);
+
+  const legacy = new Host(t);
+  const eventCtx = { ...legacy.ctx };
+  Reflect.deleteProperty(eventCtx, "waitForIdle");
+  const wait = t.mock.fn(async () => {});
+  Object.assign(legacy.ctx, { waitForIdle: wait });
+  const dispatch = t.mock.fn((message: string) => {
+    assert.equal(message, "/goal:2 status");
+    void legacy.command("status");
+  });
+  Object.assign(legacy.loop.pi, {
+    getCommands: () => [{ source: "extension", name: "goal:2",
+      description: "Start, inspect, pause, resume, rotate or clear a verifiable goal" }],
+    sendUserMessage: dispatch,
+  });
+  await legacy.loop.waitForQuotaIdle!(eventCtx);
+  await legacy.loop.waitForQuotaIdle!(eventCtx);
+  assert.equal(dispatch.mock.callCount(), 1);
+  assert.equal(wait.mock.callCount(), 2);
+  assert.deepEqual(legacy.notices, []);
+});
+
 test("idle parity, command dispatch, dynamic tool exposure and inherited status bar", async t => {
   const h = new Host(t);
   assert.equal(h.request(), undefined);
@@ -311,6 +374,7 @@ test("idle parity, command dispatch, dynamic tool exposure and inherited status 
   assert.deepEqual(h.active, ["read", "create_goal", "get_goal", "update_goal"]);
   assert.equal(h.sent.at(-1)?.triggerTurn, true);
   assert.match(h.sent.at(-1)!.message.content, /<goal_contract>/);
+  assert.match(h.sent.at(-1)!.message.content, /check git status and remove any temporary or scratch files you created/);
   await h.command("status");
   assert.match(h.notices.at(-1)!, /task.*\nWave/);
   await h.command("pause");
@@ -638,7 +702,9 @@ test("update_goal exposes a flat enum and requires a concrete reason, active goa
   const h = new Host(t);
   const tool = h.tools.get("update_goal")!;
   const schema = JSON.parse(JSON.stringify(tool.parameters));
-  assert.deepEqual(schema.properties.status, { type: "string", enum: ["complete", "blocked"] });
+  assert.deepEqual(schema.properties.status, { type: "string", enum: ["complete", "blocked", "checkpoint"] });
+  assert.equal(schema.properties.note.type, "string");
+  assert.match(schema.properties.note.description, /Required when status is checkpoint/);
   assert.deepEqual(schema.required, ["status"]);
   assert.equal(schema.properties.reason.type, "string");
   assert.equal(schema.additionalProperties, false);
@@ -658,6 +724,58 @@ test("update_goal exposes a flat enum and requires a concrete reason, active goa
   assert.equal(h.branch.length, writes);
   await h.command("pause");
   assert.equal((await h.update(undefined, blocked)).isError, true);
+});
+
+test("checkpoint validates the entire note, active goal, signal and budget before writing", async t => {
+  const h = new Host(t);
+  const save = (note: unknown, signal?: AbortSignal) => h.update(signal, { status: "checkpoint", note });
+  assert.equal((await save("no goal")).isError, true);
+  await h.command("--tokens 20 --verify 'touch checked' task");
+  const writes = h.branch.length;
+  for (const note of [undefined, null, false, 1, {}, "", " \n\t ", "bad\0note", "x".repeat(2048) + "\0"]) {
+    assert.equal((await save(note)).isError, true);
+  }
+  assert.equal((await save("cancelled", AbortSignal.abort())).isError, true);
+  h.goal.tokensUsed = 20;
+  assert.equal((await save("exhausted")).isError, true);
+  assert.equal(h.branch.length, writes);
+  assert.equal(h.goal.handoffNote, undefined);
+  h.goal.tokensUsed = 0;
+  h.goal.updatedAt = 1;
+  const note = "proved A; " + "b".repeat(2048);
+  const result = await save("  " + note + "  ");
+  assert.equal(result.isError, false);
+  assert.match(JSON.stringify(result.content), /Checkpoint saved for compaction and wave handoffs\./);
+  assert.equal(h.goal.handoffNote, note.slice(0, 2048));
+  assert.ok(h.goal.updatedAt > 1);
+  assert.equal(h.branch.length, writes + 1);
+  assert.deepEqual(restoreFromBranch({ getBranch: () => h.branch }), h.state.data);
+  assert.equal(existsSync(h.file("checked")), false);
+  assert.equal(h.goal.verifiedCompleteGen, null);
+  await h.command("pause");
+  assert.equal((await save("paused")).isError, true);
+  assert.equal(h.goal.handoffNote, note.slice(0, 2048));
+});
+
+test("checkpoint preserves both verified completion evidence and pending blockers at settlement", async t => {
+  for (const status of ["complete", "blocked"]) {
+    const h = new Host(t);
+    await h.command("--verify true task");
+    const request = status === "blocked" ? blocked : { status };
+    assert.equal((await h.update(undefined, request)).isError, false);
+    const { verifiedCompleteGen, verifiedCompleteFp, generation } = h.goal;
+    if (status === "complete") assert.ok(verifiedCompleteFp && verifiedCompleteGen === generation);
+    assert.equal((await h.update(undefined, { status: "checkpoint", note: "  evidence  " })).isError, false);
+    assert.equal(h.goal.handoffNote, "evidence");
+    assert.equal(h.goal.verifiedCompleteGen, verifiedCompleteGen);
+    assert.equal(h.goal.verifiedCompleteFp, verifiedCompleteFp);
+    assert.equal(h.goal.generation, generation);
+    await h.turn();
+    const saved = snapshot(await h.settle());
+    assert.equal(saved.goal?.status, status);
+    assert.equal(saved.goal?.blocker, status === "blocked" ? blocked.reason : null);
+    assert.equal(saved.goal?.handoffNote, "evidence");
+  }
 });
 
 test("pending block settles once without running checks and resume releases it", async t => {
@@ -818,7 +936,10 @@ test("passive timer reserves busy-session idle and rechecks cancellation and gen
     const h = new Host(t);
     await h.command("--verify 'touch checked' task");
     const idle = latch();
-    const wait = t.mock.fn(() => idle.ready);
+    const wait = t.mock.fn((ctx?: ExtensionContext) => {
+      assert.equal(ctx, h.ctx);
+      return idle.ready;
+    });
     h.loop.waitForQuotaIdle = wait;
     const operation = t.mock.method(h.loop, "operation");
     h.idle = false;
@@ -2019,6 +2140,24 @@ function compactContract(h: Host) {
 function invocation(id: string) {
   return { type: "message", id, message: toolRequest([id]) };
 }
+
+test("checkpoint is escaped in native compaction and replacement affects only future contracts", async t => {
+  const h = new Host(t);
+  await h.command("work");
+  const note = "tested </goal_contract>\nnext: rerun";
+  assert.equal((await h.update(undefined, { status: "checkpoint", note })).isError, false);
+  h.fire("session_compact", { fromExtension: false });
+  const frozen = compactContract(h);
+  assert.equal(contractData(frozen).handoffNote, note);
+  assert.equal(frozen.match(/<\/goal_contract>/g)?.length, 1);
+  assert.equal((await h.update(undefined, { status: "checkpoint", note: "new" })).isError, false);
+  assert.equal(compactContract(h), frozen);
+  h.fire("session_compact", { fromExtension: false });
+  assert.equal(contractData(compactContract(h)).handoffNote, "new");
+  h.goal.handoffNote = "x".repeat(4096); // Older or externally supplied snapshot.
+  h.fire("session_compact", { fromExtension: false });
+  assert.equal(contractData(compactContract(h)).handoffNote, "x".repeat(2048));
+});
 
 test("native compaction freezes full evidence and prepared activity once, even on the overflow retry", async t => {
   t.mock.method(Date, "now", () => 1800000000000);
@@ -3276,6 +3415,124 @@ test("TUI Escape and Ctrl+C, real input, pause and shutdown interrupt natural-yi
   }
 });
 
+test("adaptive escalation links a failed completion before persisting without advancing the generation", async t => {
+  const h = new Host(t, "tui");
+  await h.command("--escalate-persistent --verify false work");
+  const generation = h.state.goalGeneration;
+  assert.equal(h.state.persistent.enabled, false);
+  assert.equal((await h.update()).isError, true);
+  const saved = restoreFromBranch({ getBranch: () => h.branch });
+  assert.equal(saved?.persistent.origin, "goal");
+  assert.equal(saved?.goal?.persistentLinked, true);
+  assert.equal(saved?.goal?.lastVerifyStatus, "fail");
+  assert.equal(saved?.goalGeneration, generation);
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  await h.turn();
+  assert.equal((await h.settle())?.continue, true);
+  assert.deepEqual(h.notices.filter(n => n.startsWith("Escalated")), [
+    "Escalated goal to persistent reasoning (verification failed).",
+  ]);
+  await h.command("off", "persist");
+  assert.equal(h.goal.escalatePersistent, false);
+  assert.equal((await h.update()).isError, true);
+  assert.equal(h.state.persistent.enabled, false);
+  assert.deepEqual(h.footerCalls, ["mount", "unmount"]);
+});
+
+test("only a continuing failed audit escalates, never an unproven pass or terminal decision", async t => {
+  for (const flags of ["--verify false", "--verify true", "--verify false --no-progress 1", "--verify 'touch done'"]) {
+    const h = new Host(t);
+    await h.command(`--escalate-persistent ${flags} task`);
+    await h.turn();
+    const decision = await h.settle();
+    const saved = snapshot(decision);
+    const fail = flags === "--verify false";
+    assert.equal(saved.persistent.enabled, fail, flags);
+    assert.equal(saved.goal?.persistentLinked, fail, flags);
+    assert.equal(decision?.continue, fail || flags === "--verify true", flags);
+    assert.equal(h.notices.filter(n => n.startsWith("Escalated")).length, fail ? 1 : 0, flags);
+  }
+});
+
+test("failed audit at a terminal wave never enables persistent reasoning, including passive settlement", async t => {
+  for (const passive of [false, true]) {
+    const h = new Host(t, "tui");
+    await h.command("--escalate-persistent --verify false --waves 1 --wave-turns 1 task");
+    await h.turn();
+    if (passive) {
+      await yieldToExternal(h, foreignSteer);
+      h.fire("agent_settled", { aborted: false });
+      await until(() => h.goal.status !== "active", "final wave limit");
+    } else {
+      const decision = await h.settle();
+      assert.equal(decision?.continue, false);
+      assert.equal(snapshot(decision).persistent.enabled, false);
+    }
+    assert.equal(h.goal.lastVerifyStatus, "fail");
+    assert.equal(h.goal.budgetExceededReason, "max_waves");
+    assert.equal(h.state.persistent.origin, null);
+    assert.equal(h.goal.persistentLinked, false);
+    assert.ok(!h.notices.some(n => n.startsWith("Escalated")));
+    assert.deepEqual(h.footerCalls, []);
+    assert.equal(h.request(), undefined);
+  }
+});
+
+test("failed audit waits for wave handoff to clear the wall budget before escalating", async t => {
+  const h = new Host(t);
+  await h.command("--escalate-persistent --verify false --wall 1h --wave-turns 1 task");
+  await h.turn();
+  const operate = h.loop.operation.bind(h.loop);
+  let operations = 0;
+  h.loop.operation = async (run, signal) => {
+    const value = await operate(run, signal);
+    if (++operations === 2) h.goal.wallStartedAt -= 3_600_000;
+    return value;
+  };
+  const saved = snapshot(await h.settle());
+  assert.equal(operations, 2);
+  assert.equal(saved.goal?.budgetExceededReason, "wall");
+  assert.equal(saved.persistent.enabled, false);
+  assert.ok(!h.notices.some(n => n.startsWith("Escalated")));
+});
+
+test("adaptive reasoning respects eligibility, manual and CLI ownership, paused goals and explicit opt-out", async t => {
+  for (const mode of ["ineligible", "manual", "cli", "paused", "off", "ordinary"] as const) {
+    const h = new Host(t);
+    if (mode === "ineligible") h.ctx.model = { ...model, id: "different" };
+    if (mode === "manual" || mode === "cli") h.state.setPersistent(mode);
+    await h.command(mode === "ordinary" ? "task" : "--escalate-persistent task");
+    if (mode === "paused") await h.command("pause");
+    if (mode === "off") await h.command("off", "persist");
+    const before = h.state.snapshot();
+    assert.equal(h.loop.escalateToPersistent(h.ctx, h.goal, "test"), false, mode);
+    assert.deepEqual(h.state.data, before);
+    assert.ok(!h.notices.some(n => n.startsWith("Escalated")));
+  }
+});
+
+test("adaptive wave escalation is saved inside the first eligible compaction snapshot", async t => {
+  for (const eligibleWave of [2, 3]) {
+    const h = new Host(t);
+    await h.command("--escalate-persistent --wave-turns 1 task");
+    if (eligibleWave === 3) {
+      h.ctx.model = { ...model, id: "other" };
+      await h.turn(toolRequest(), { tools: 1 });
+      assert.equal(h.goal.currentWave, 2);
+      assert.equal(h.state.persistent.enabled, false);
+      h.ctx.model = model;
+    }
+    const rotation = await h.turn(toolRequest(), { tools: 1 });
+    const draft = rotation?.entries?.find(e => e.type === "compaction");
+    const saved = restoreFromBranch({ getBranch: () => [draft] });
+    assert.equal(saved?.goal?.currentWave, eligibleWave);
+    assert.equal(saved?.goal?.persistentLinked, true);
+    assert.equal(saved?.persistent.origin, "goal");
+    assert.deepEqual(saved, snapshot(rotation));
+    assert.equal(h.notices.at(-1), `Escalated goal to persistent reasoning (wave ${eligibleWave}).`);
+  }
+});
+
 test("update_goal rejects false completion and the mechanical breaker accounts once per eligible turn", async t => {
   const h = new Host(t);
   await h.command("--persistent --verify false --verify true work");
@@ -3771,6 +4028,106 @@ test("auto context rotates at 44 MiB payload bytes even when token usage is unkn
   }
 });
 
+const failedCompact = { reason: "threshold", aborted: false, errorMessage: "Auto-compaction failed: empty summary" };
+
+test("auto-compaction failure only arms a clean wave at turn end or settlement", async t => {
+  for (const boundary of ["turn_end", "settlement"]) {
+    const h = new Host(t);
+    await h.command("--waves 0 task");
+    if (boundary === "turn_end") h.fire("turn_start");
+    else await h.turn();
+    const before = h.state.snapshot();
+    const count = h.branch.length;
+    const op = t.mock.method(h.loop, "operation");
+    for (let i = 0; i < 2; i++) assert.equal(h.fire("session_compact_failed", failedCompact), undefined);
+    assert.equal(h.state.forceWaveNextTurn, true);
+    assert.equal(op.mock.callCount(), 0);
+    assert.deepEqual(h.state.snapshot(), before);
+    assert.equal(h.branch.length, count);
+    assert.equal(h.sent.length, 1);
+    const result = boundary === "turn_end" ? await h.end(assistant()) : await h.settle();
+    assert.equal(result?.continue, true);
+    assert.equal(waveDraft(result)?.firstKeptEntryId, null);
+    assert.equal(snapshot(result).goal?.currentWave, 2);
+    assert.equal(h.state.forceWaveNextTurn, false);
+    assert.equal(waveDraft(await h.turn()), undefined);
+  }
+});
+
+test("auto-compaction failure recovers overflow once and blocks an immediate repeat even with unlimited waves", async t => {
+  for (const [status, retry] of [[400, 400], [200, 200], [400, 413], [413, 400]]) {
+    const h = new Host(t);
+    await h.command("--waves 0 task");
+    const error = status === 400 ? "invalid request" : status === 413 ? "Payload too large" : "Prompt too long";
+    await h.turn(assistant("", error), { status });
+    if (status !== 413) h.fire("session_compact_failed", { ...failedCompact, reason: "overflow" });
+    const first = await h.settle([upstream]);
+    assert.equal(first?.continue, true);
+    assert.deepEqual(first?.entries?.[0], upstream);
+    assert.equal(waveDraft(first)?.firstKeptEntryId, null);
+    assert.equal(h.goal.currentWave, 2);
+    await h.turn(assistant("", retry === 413 ? "Payload too large" : "maximum context exceeded"), { status: retry });
+    h.fire("session_compact_failed", failedCompact);
+    if (status !== 413) assert.equal(h.state.forceWaveNextTurn, false);
+    const repeat = await h.settle();
+    assert.equal(repeat?.continue, false);
+    assert.equal(waveDraft(repeat), undefined);
+    assert.equal(h.goal.currentWave, 2);
+    assert.equal(h.goal.status, "blocked");
+    assert.match(h.goal.blocker!, retry === 413 ? /payload too large/ : /context overflow.*\/compact.*\/goal resume/i);
+  }
+});
+
+test("auto-compaction failure ignores manual, aborted, inactive, disabled, permanent and quota cases", async t => {
+  for (const mode of ["idle", "paused", "disabled", "aborted", "manual", "401 Unauthorized", "HTTP 403",
+    "invalid_request_error", "429 rate limit", "insufficient_quota", "Monthly usage limit reached", "503 unavailable"]) {
+    const h = new Host(t);
+    if (mode !== "idle") await h.command(mode === "disabled" ? "--no-waves task" : "task");
+    if (mode === "paused") await h.command("pause");
+    h.fire("session_compact_failed", {
+      reason: mode === "manual" ? "manual" : "threshold", aborted: mode === "aborted",
+      errorMessage: "Auto-compaction failed: " + mode,
+    });
+    assert.equal(h.state.forceWaveNextTurn, false, mode);
+    assert.equal(waveDraft(await h.turn(assistant("", "context overflow"), { status: 400 })), undefined, mode);
+    assert.equal(waveDraft(await h.settle()), undefined, mode);
+  }
+});
+
+test("auto-compaction failure respects competing compactions, wave limits and recovery resets", async t => {
+  for (const mode of ["competing", "cap", "completed", "compact", "replace"]) {
+    const h = new Host(t);
+    await h.command(mode === "cap" ? "--waves 1 task" : "task");
+    h.fire("session_compact_failed", failedCompact);
+    if (mode === "completed") {
+      await h.turn(assistant("", "context overflow"), { status: 400 });
+      assert.ok(waveDraft(await h.settle()));
+      assert.equal(waveDraft(await h.turn()), undefined);
+      h.fire("session_compact_failed", failedCompact);
+      assert.equal(h.state.forceWaveNextTurn, true);
+      assert.ok(waveDraft(await h.turn()));
+    }
+    if (mode === "compact") {
+      h.fire("session_compact", { fromExtension: false });
+      assert.equal(h.state.forceWaveNextTurn, false);
+    }
+    if (mode === "replace") await h.command("--replace new");
+    await h.turn(assistant("", "context overflow"), { status: 400 });
+    const result = await h.settle(mode === "competing" ? [compaction] : []);
+    assert.equal(result?.continue, false, mode);
+    assert.deepEqual(result?.entries?.filter(e => e.type === "compaction"), mode === "competing" ? [compaction] : [], mode);
+    assert.equal(h.goal.status, mode === "cap" ? "budget_limited" : "blocked", mode);
+    if (mode === "cap") assert.equal(h.goal.budgetExceededReason, "max_waves");
+    if (mode === "competing") assert.deepEqual(result?.entries?.[0], compaction);
+  }
+  const manual = new Host(t);
+  await manual.command("task");
+  await manual.command("wave");
+  manual.fire("session_compact_failed", failedCompact);
+  manual.fire("session_compact", { fromExtension: false });
+  assert.ok(waveDraft(await manual.turn()), "successful compaction must not cancel a prior /goal wave");
+});
+
 test("HTTP 413 rotates one fresh wave, blocks on immediate repeat and resets after a completed turn", async t => {
   const tooLarge = "Provider API error (413): payload too large";
   for (const waves of ["", "--waves 0"]) {
@@ -4155,6 +4512,28 @@ test("custom footer mounts on TUI persistent activation and unmounts on /persist
     assert.equal(f.state.persistent.enabled, false, label);
     assert.ok(f.notices.some(note => /Could not select the physical Astra model/.test(note)), label);
   }
+});
+
+test("live model allowlist controls escalation, footer, status and request encoding together", async t => {
+  const h = new Host(t, "tui");
+  const other = { ...model, id: "Next-fast" };
+  h.ctx.model = other;
+  h.settings = { piPersistent: { persistentModels: [" OPENAI/next-* "] } };
+  await h.command("--escalate-persistent --verify false task");
+  assert.equal((await h.update()).isError, true);
+  assert.equal(h.state.persistent.origin, "goal");
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  await h.command("status", "persist");
+  assert.match(h.notices.at(-1)!, /Persistent on \(goal\) · sk-api/);
+  const payload = { model: other.id, input: [{ role: "user", content: "work" }], reasoning: { effort: "high" } };
+  assert.match(JSON.stringify(h.request(payload)), /"effort":"disabled"/);
+  h.settings = { piPersistent: { persistentModels: ["other/next-*"] } };
+  h.loop.refreshStatusBar(h.ctx);
+  assert.deepEqual(h.footerCalls, ["mount", "unmount"]);
+  assert.match(h.statuses.at(-1)![1]!, /Persistent \(inactive\)/);
+  assert.equal(h.request(payload), undefined);
+  await h.command("status", "persist");
+  assert.match(h.notices.at(-1)!, /non-astra.*\nWire auto · passthrough/);
 });
 
 test("custom footer unmounts on wire-ineligible model switch", async t => {

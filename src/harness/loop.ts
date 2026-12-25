@@ -10,12 +10,12 @@ import {
   CONTRACT_ANCHOR_TYPE, EVENT_TYPE, STATE_TYPE, WAVE_SOURCE, type BudgetReason, type GoalEventKind,
   type GoalState, type PersistedContractAnchor, type ToolActivityEntry,
 } from "../types.ts";
-import { resolveCustomFooterEnabled, resolveEffectiveThresholds } from "../state/pi-config.ts";
+import { resolveCustomFooterEnabled, resolveEffectiveThresholds, resolvePersistentModelPatterns } from "../state/pi-config.ts";
 import { activeWallSec, effectiveVerifyDeadlineMs, hardLimit, remainingWallMs, restoreContractAnchor, SessionState } from "../state/store.ts";
 import { anchorDigest } from "../model-layer/controls.ts";
 import { syncVirtualModelsFromRegistry } from "../model-layer/virtual-models.ts";
 import { isUnsupportedDisabledEffort400, resolveRoute, WireAdapter, type RequestMeta } from "../model-layer/wire.ts";
-import { maskToolResult } from "../masking/mask.ts";
+import { maskToolResult, pruneOldMaskedLogs } from "../masking/mask.ts";
 import { VerificationInterrupted } from "../verify/deliverables.ts";
 import { computeWorkspaceFingerprint, type Fingerprint } from "../verify/fingerprint.ts";
 import { normalizeVisibleText, turnDigest } from "../verify/normalize.ts";
@@ -65,7 +65,7 @@ export class GoalLoop implements LoopHost {
   readonly state = new SessionState();
   readonly wire = new WireAdapter();
   pendingCreate?: PendingCreate;
-  waitForQuotaIdle?: () => Promise<void> | undefined;
+  waitForQuotaIdle?: (ctx?: ExtensionContext) => Promise<void> | undefined;
   private quotaIdle?: Promise<void>;
   private runOwner: "none" | "unrelated" | { goalId: string } = "none";
   private activeGoalThisTurnId: string | null = null;
@@ -99,6 +99,7 @@ export class GoalLoop implements LoopHost {
   private lastPayloadBytes: number | null = null;
   private warnedPayloadWindowKey: string | null = null;
   private payloadRecoveryPending: (GoalStart & { wave: number }) | null = null;
+  private compactFailRecovery: (GoalStart & { wave: number; rotated: boolean; ownsForce?: boolean }) | null = null;
   private customFooterToken: symbol | null = null;
   private unmountingFooter = false;
   private footerSuperseded = false;
@@ -118,6 +119,19 @@ export class GoalLoop implements LoopHost {
     if (this.warnedOverrideSignature === signature) return false;
     this.warnedOverrideSignature = signature;
     ctx.ui.notify(formatOverrideWarning(mismatch), "warning");
+    return true;
+  }
+
+  escalateToPersistent(ctx: Ctx, goal: GoalState, reason: string): boolean {
+    if (goal.status !== "active" || goal.escalatePersistent !== true || this.state.persistent.enabled) return false;
+    const route = resolveRoute({ model: ctx.model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" },
+      this.wire.allOpenAI, resolvePersistentModelPatterns(this.pi.getSettings?.()));
+    if (route === undefined) return false;
+    this.state.setPersistent("goal");
+    this.isolatedWireGoalId = null;
+    this.warnOverrideMismatch(ctx);
+    this.refreshStatusBar(ctx);
+    ctx.ui.notify(`Escalated goal to persistent reasoning (${reason}).`, "info");
     return true;
   }
 
@@ -159,6 +173,7 @@ export class GoalLoop implements LoopHost {
     this.hadToolWorkInRun = false;
     this.idleProseStreak = 0;
     this.payloadRecoveryPending = null;
+    this.compactFailRecovery = null;
   }
 
   private syncGeneration(): void {
@@ -252,7 +267,8 @@ export class GoalLoop implements LoopHost {
     const { persistent, goal } = this.state;
     if (persistent.enabled !== true) return false;
     if (persistent.origin === "goal" && (this.isDeferredGoal(goal) || this.isolatedWireGoalId === goal?.id)) return false;
-    return resolveRoute({ model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" }, this.wire.allOpenAI) !== undefined;
+    return resolveRoute({ model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" },
+      this.wire.allOpenAI, resolvePersistentModelPatterns(this.pi.getSettings?.())) !== undefined;
   }
 
   private shouldMountCustomFooter(ctx: Ctx, model: Model<Api> | undefined): boolean {
@@ -276,7 +292,8 @@ export class GoalLoop implements LoopHost {
     this.footerContext = ctx;
     this.footerModel = model;
     const routeCtx = { model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" as const };
-    const wireEligible = resolveRoute(routeCtx, this.wire.allOpenAI) !== undefined;
+    const wireEligible = resolveRoute(routeCtx, this.wire.allOpenAI,
+      resolvePersistentModelPatterns(this.pi.getSettings?.())) !== undefined;
     const shouldMount = this.shouldMountCustomFooter(ctx, model);
     if (shouldMount && this.customFooterToken === null) {
       const token = Symbol("pi-persistent-footer");
@@ -575,7 +592,14 @@ export class GoalLoop implements LoopHost {
     }
   }
 
+  private compactFailureFor(goal: GoalState) {
+    const pending = this.compactFailRecovery;
+    return pending?.wave === goal.currentWave && this.matchesGoal(goal, pending) ? pending : null;
+  }
+
   private compact(ctx: Ctx, fromExtension: boolean): void {
+    if (this.state.goal && this.compactFailureFor(this.state.goal)?.ownsForce) this.state.forceWaveNextTurn = false;
+    this.compactFailRecovery = null;
     this.wire.reset();
     this.lastPayloadBytes = null;
     this.warnedPayloadWindowKey = null;
@@ -778,9 +802,9 @@ export class GoalLoop implements LoopHost {
     this.lastTurn = { id: event.messageEntryId, message: event.message, requestSeq: this.wire.lastRequestMeta?.requestSeq };
     const goal = this.state.goal;
     if (!this.chargeable(goal, event)) return undefined;
-    if (event.outcome === "completed" && this.payloadRecoveryPending !== null &&
-        this.matchesGoal(goal, this.payloadRecoveryPending)) {
-      this.payloadRecoveryPending = null;
+    if (event.outcome === "completed") {
+      this.compactFailRecovery = null;
+      if (this.payloadRecoveryPending && this.matchesGoal(goal, this.payloadRecoveryPending)) this.payloadRecoveryPending = null;
     }
     this.trackToolWork(event, ctx);
     goal.tokensUsed += tokenDeltaFromUsage(event.message.usage);
@@ -816,6 +840,7 @@ export class GoalLoop implements LoopHost {
     const exhausted = hardLimit(goal);
     if (exhausted) return this.limit(at, exhausted);
     goal.currentWave++;
+    if (goal.currentWave >= 2) this.escalateToPersistent(ctx, goal, `wave ${goal.currentWave}`);
     goal.turnsInWave = goal.continuationsInWave = 0;
     goal.updatedAt = Date.now();
     this.state.forceWaveNextTurn = false;
@@ -867,7 +892,7 @@ export class GoalLoop implements LoopHost {
     if (goal.quotaWaits >= goal.maxQuotaWaits) return this.finish(at, "usage_limited");
     // Reserve the busy session's idle promise now, without awaiting it. During
     // agent_settled isIdle() is already true and a new wait would resolve early.
-    this.quotaIdle = this.waitForQuotaIdle?.();
+    this.quotaIdle = this.waitForQuotaIdle?.(at.ctx);
     if (!this.quotaIdle) return this.finish(at, "usage_limited");
     goal.quotaWaits++;
     goal.nextRetryAt = Date.now() + goal.quotaBackoffSec * Math.min(4, goal.quotaWaits) * 1000;
@@ -881,12 +906,17 @@ export class GoalLoop implements LoopHost {
       return this.finish(at);
     }
     const error = this.lastTurn?.message.errorMessage || turn?.message.errorMessage || "Unknown provider failure";
-    if (isPayloadTooLarge(this.lastStatus, error)) {
+    const recovery = this.compactFailureFor(goal);
+    const canRotate = !goal.wavesDisabled && !event.entries.some(entry => entry.type === "compaction");
+    const overflow = recovery && canRotate &&
+      (this.lastStatus === 400 || /context|overflow|too long|maximum context|exceeds/i.test(error));
+    const payloadTooLarge = isPayloadTooLarge(this.lastStatus, error);
+    if (overflow || payloadTooLarge) {
+      // Share the one-shot limit so alternating overflow and HTTP 413 cannot spin.
       const alreadyRecovered = this.payloadRecoveryPending !== null &&
         this.matchesGoal(goal, this.payloadRecoveryPending) && goal.currentWave === this.payloadRecoveryPending.wave;
-      const canRotate = !goal.wavesDisabled && !alreadyRecovered &&
-        !event.entries.some(entry => entry.type === "compaction");
-      if (!canRotate) {
+      if (!canRotate || alreadyRecovered || recovery?.rotated) {
+        if (overflow) return this.block(at, "Context overflow persisted after a fresh wave. Run /compact, then /goal resume.");
         return this.block(at, "Provider request exceeded byte-size limit (payload too large). Native compaction may " +
           "retain recent images; run /goal resume then /goal wave (or /compact, then /goal resume).");
       }
@@ -895,9 +925,9 @@ export class GoalLoop implements LoopHost {
       if (!rotated) return undefined;
       if (rotated.continue === true && this.state.goalGeneration === startGen &&
           this.state.goal === goal && goal.status === "active") {
-        this.payloadRecoveryPending = {
-          goalId: goal.id, generation: this.state.goalGeneration, wave: goal.currentWave,
-        };
+        const next = { goalId: goal.id, generation: goal.generation, wave: goal.currentWave };
+        if (recovery) this.compactFailRecovery = { ...next, rotated: true };
+        if (payloadTooLarge) this.payloadRecoveryPending = next;
       }
       return rotated;
     }
@@ -988,18 +1018,8 @@ export class GoalLoop implements LoopHost {
     }
   }
 
-  private async continueGoal(at: Settlement): Promise<Decision> {
+  private continueGoal(at: Settlement): BoundaryResult {
     const { goal, ctx } = at;
-    const generation = this.state.goalGeneration;
-    if (this.waveDue(goal, ctx)) {
-      if (at.allowCompact === false) {
-        if (waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
-        this.state.forceWaveNextTurn = true;
-      } else {
-        const rotated = await this.rotate(at);
-        if (rotated || generation !== this.state.goalGeneration || ctx.hasPendingMessages()) return rotated;
-      }
-    }
     goal.continuationsInWave++;
     goal.totalContinuations++;
     goal.updatedAt = Date.now();
@@ -1014,7 +1034,7 @@ export class GoalLoop implements LoopHost {
     else if (external) {
       this.deferredExternal = {
         goalId: at.goal.id, generation: this.state.goalGeneration, turn,
-        idle: this.deferredExternal?.idle ?? this.waitForQuotaIdle?.(),
+        idle: this.deferredExternal?.idle ?? this.waitForQuotaIdle?.(at.ctx),
       };
     }
     return external;
@@ -1045,26 +1065,44 @@ export class GoalLoop implements LoopHost {
     if (startGen !== this.state.goalGeneration || lostIdle(at)) return undefined;
     if (result === "limit") return this.limit(at, hardLimit(goal) ?? "wall");
     if (this.yieldToInput(at, turn)) return undefined;
-    if (result === "cancelled") return at.event && this.state.forceWaveNextTurn ? this.continueGoal(at) : undefined;
-    this.accountTurn(goal, turn);
+    if (result === "cancelled") {
+      if (!at.event || !this.state.forceWaveNextTurn) return undefined;
+    } else {
+      this.accountTurn(goal, turn);
+    }
     return this.afterAudit(at, result);
   }
 
-  private afterAudit(at: Settlement, result: "complete" | "failed"): Decision | Promise<Decision> {
-    const { goal } = at;
+  private async afterAudit(at: Settlement, result: "complete" | "failed" | "cancelled"): Promise<Decision> {
+    const { goal, ctx } = at;
     const afterCheck = hardLimit(goal);
     if (afterCheck) return this.limit(at, afterCheck);
     if (result === "complete") {
       this.state.transition("complete");
       return this.finish(at, "complete");
     }
-    if (this.hasDeferredWave(goal) && waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
-    if (goal.noProgressStreak >= goal.maxNoProgress) {
-      return this.block(at, goal.lastVerifySummary ?? "Repeated or empty responses without progress.");
+    if (result === "failed") {
+      if (this.hasDeferredWave(goal) && waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
+      if (goal.noProgressStreak >= goal.maxNoProgress) {
+        return this.block(at, goal.lastVerifySummary ?? "Repeated or empty responses without progress.");
+      }
+      if (this.idleProseStreak >= goal.maxNoProgress) {
+        return this.block(at, "Repeated text-only replies without tool activity or workspace changes.");
+      }
     }
-    if (this.idleProseStreak >= goal.maxNoProgress) {
-      return this.block(at, "Repeated text-only replies without tool activity or workspace changes.");
+    // A due wave can still stop at the cap or exhaust the wall budget during handoff.
+    // Successful rotations escalate only after the handoff, in rotate().
+    if (this.waveDue(goal, ctx)) {
+      if (at.allowCompact === false) {
+        if (waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
+        this.state.forceWaveNextTurn = true;
+      } else {
+        const generation = this.state.goalGeneration;
+        const rotated = await this.rotate(at);
+        if (rotated || generation !== this.state.goalGeneration || ctx.hasPendingMessages()) return rotated;
+      }
     }
+    if (result === "failed" && goal.lastVerifyStatus === "fail") this.escalateToPersistent(at.ctx, goal, "verification failed");
     return this.continueGoal(at);
   }
 
@@ -1186,6 +1224,7 @@ export class GoalLoop implements LoopHost {
   private registerSession(): void {
     const { pi } = this;
     pi.on("session_start", (event, ctx) => {
+      pruneOldMaskedLogs({ cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId() });
       if (typeof pi.registerVirtualModel === "function" && typeof ctx.modelRegistry?.find === "function") {
         syncVirtualModelsFromRegistry(pi, ctx.modelRegistry);
       }
@@ -1215,7 +1254,18 @@ export class GoalLoop implements LoopHost {
       this.unsubscribe = undefined;
     });
     pi.on("session_before_compact", (event, ctx) => this.beforeCompact(event, ctx));
-    pi.on("session_compact_failed", () => { this.preparedCompaction = undefined; });
+    pi.on("session_compact_failed", event => {
+      this.preparedCompaction = undefined;
+      const goal = this.state.goal;
+      if (event.aborted || event.reason === "manual" || !this.goalActiveForCurrentRun(goal) ||
+          goal.wavesDisabled || this.compactFailureFor(goal)) return;
+      const err = (event.errorMessage ?? "").replace(/^(?:Auto-compaction|Context overflow recovery) failed:\s*/i, "");
+      if (permanentErrors.some(pattern => pattern.test(err)) || rateLimited(null, err) || isHardQuotaExhaustion(err)) return;
+      // Pi can still be preparing a request. Only a boundary may commit a wave.
+      this.compactFailRecovery = { goalId: goal.id, generation: goal.generation, wave: goal.currentWave,
+        rotated: false, ownsForce: !this.state.forceWaveNextTurn };
+      this.state.forceWaveNextTurn = true;
+    });
     pi.on("session_compact", (event, ctx) => this.compact(ctx, event.fromExtension));
     pi.on("context", (event, ctx) => this.context(event, ctx));
     pi.on("context_with_system", ({ messages }) => this.alignGuard(messages));
@@ -1229,7 +1279,8 @@ export class GoalLoop implements LoopHost {
     this.activeTriggerKey = null;
     const { persistent, goal } = this.state;
     const inactive = persistent.origin === "goal" && (this.isDeferredGoal(goal) || this.isolatedWireGoalId === goal?.id);
-    const modified = this.wire.prepare(payload, ctx, inactive ? { ...persistent, enabled: false, origin: null } : persistent);
+    const modified = this.wire.prepare(payload, ctx, inactive ? { ...persistent, enabled: false, origin: null } : persistent,
+      Date.now(), resolvePersistentModelPatterns(this.pi.getSettings?.()));
     const estimatedBytes = estimatePayloadBytes(modified ?? payload);
     this.lastPayloadBytes = estimatedBytes;
     if (persistent.enabled && !this.goalActiveForCurrentRun(this.state.goal) &&

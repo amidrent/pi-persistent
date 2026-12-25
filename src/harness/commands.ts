@@ -6,13 +6,13 @@ import { VerificationInterrupted } from "../verify/deliverables.ts";
 import { computeWorkspaceFingerprint } from "../verify/fingerprint.ts";
 import { resolveRoute } from "../model-layer/wire.ts";
 import { isOwnedVirtual, resolvePhysicalModel } from "../model-layer/virtual-models.ts";
-import { resolveEffectiveThresholds } from "../state/pi-config.ts";
+import { resolveEffectiveThresholds, resolvePersistentModelPatterns } from "../state/pi-config.ts";
 import { describeGoal, formatDuration, formatThresholdHud } from "../ui/render.ts";
 import type { LoopHost } from "./host.ts";
 import { mechanical } from "./prompts.ts";
 
 function routeName(loop: LoopHost, ctx: ExtensionContext): string {
-  const route = resolveRoute(ctx, loop.wire.allOpenAI);
+  const route = resolveRoute(ctx, loop.wire.allOpenAI, resolvePersistentModelPatterns(loop.pi.getSettings?.()));
   if (!route) return "non-astra";
   if (route.model.api === "openai-codex-responses") return "codex";
   return route.isOAuth ? "oauth" : "sk-api";
@@ -236,7 +236,8 @@ const goalDescription = "Start, inspect, pause, resume, rotate or clear a verifi
 function bindGoalCommand(loop: LoopHost) {
   let wait: ExtensionCommandContext["waitForIdle"] | undefined;
   let acquiring = false;
-  loop.waitForQuotaIdle = () => {
+  loop.waitForQuotaIdle = ctx => {
+    if (ctx && "waitForIdle" in ctx && typeof ctx.waitForIdle === "function") return ctx.waitForIdle();
     // Tool-created and restored goals may never have seen a command context. Pi 1.10
     // dispatches registered commands synchronously before input handling, even while busy.
     // Only invoke our resolved command, never submit an unresolved prompt to the model.
@@ -273,8 +274,8 @@ export function registerCommands(loop: LoopHost): void {
   pi.registerCommand("goal", {
     description: goalDescription,
     getArgumentCompletions: completions(["status", "statusbar", "statusbar on", "statusbar off", "statusbar toggle",
-      "pause", "resume", "clear", "wave", "--persistent ", "--verify ", "--deliverable ", "--replace ",
-      "--wave-turns ", "--wave-context "]),
+      "pause", "resume", "clear", "wave", "--persistent ", "--escalate-persistent ", "--verify ", "--verify-all ",
+      "--deliverable ", "--replace ", "--wave-turns ", "--wave-context "]),
     handler: bindGoalCommand(loop),
   });
   pi.on("model_select", (event, ctx) => {

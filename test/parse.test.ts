@@ -90,6 +90,23 @@ test("full option vocabulary, quoted shell arguments and literal objectives", ()
   });
 });
 
+test("verify-all is an optional creation flag, preserved and validated on goal restore", () => {
+  for (const args of ["--verify-all=1 work", "--verify-all --verify-all work", "resume --verify-all"]) {
+    assert.equal(parseGoal(args).kind, "error", args);
+  }
+  const state = new SessionState();
+  const legacy = state.create(request("--verify false task"));
+  assert.equal(Object.hasOwn(legacy, "verifyAll"), false);
+  assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+  const parsed = request("--verify false --verify-all --verify true task");
+  assert.deepEqual(parsed.config, { verifyAll: true, verifyCmds: ["false", "true"] });
+  const goal = state.create(parsed);
+  assert.equal(goal.verifyAll, true);
+  assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+  const data = { ...state.data, goal: { ...goal, verifyAll: "true" } };
+  assert.equal(restoreFromBranch({ getBranch: () => [{ ...state.draft(), data }] }), undefined);
+});
+
 test("invalid flags, durations, paths and empty commands fail without throwing", () => {
   const invalid = [
     "--tokens 0", "--tokens -4", "--tokens 1e9", "--wall -1", "--wall 1z", "--waves -1", "--mask-bytes -1",
@@ -122,6 +139,36 @@ test("persist toggles and accepts only well-formed wire and deadline controls", 
   }
 });
 
+test("adaptive reasoning is opt-in, mutually exclusive and compatible with version-1 snapshots", () => {
+  for (const flag of ["persistent", "no-persistent", "escalate-persistent"]) {
+    for (const flags of [`--escalate-persistent --${flag}`, `--${flag} --escalate-persistent`]) {
+      assert.equal(parseGoal(flags + " work").kind, "error", flags);
+    }
+  }
+  assert.equal(parseGoal("--escalate-persistent=true work").kind, "error");
+  assert.equal(parseGoal("resume --escalate-persistent").kind, "error");
+  const adaptive = request("--escalate-persistent work");
+  assert.deepEqual(adaptive, { objective: "work", config: {}, escalatePersistent: true });
+  const state = new SessionState();
+  for (const req of [request("plain"), { objective: "plain", config: { escalatePersistent: false } }]) {
+    const goal = state.create(req);
+    state.setPersistent(null);
+    assert.equal(Object.hasOwn(goal, "escalatePersistent"), false);
+    assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+  }
+  for (const req of [adaptive, { objective: "work", config: { escalatePersistent: true } }]) {
+    const goal = state.create(req);
+    assert.equal(goal.escalatePersistent, true);
+    assert.equal(state.persistent.enabled, false);
+    assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+    state.setPersistent(null);
+    assert.equal(goal.escalatePersistent, false);
+    assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+    const invalid = { ...state.data, goal: { ...goal, escalatePersistent: "false" } };
+    assert.equal(restoreFromBranch({ getBranch: () => [{ ...state.draft(), data: invalid }] }), undefined);
+  }
+});
+
 test("goal ownership transfers to manual and survives clear, replacement or completion", () => {
   const state = new SessionState();
   const goal = state.create(request("--persistent test"));
@@ -144,6 +191,23 @@ test("goal ownership transfers to manual and survives clear, replacement or comp
   state.create(request("--persistent last"));
   state.clear();
   assert.equal(state.persistent.enabled, false);
+});
+
+test("checkpoint snapshot recovery accepts legacy missing notes and nullable text but rejects other values", () => {
+  const state = new SessionState();
+  const goal = state.create(request("work"));
+  const legacy = state.draft();
+  assert.equal(Object.hasOwn(goal, "handoffNote"), false);
+  assert.deepEqual(restoreFromBranch({ getBranch: () => [legacy] }), state.data);
+  for (const note of [null, "proved A; test B next"]) {
+    goal.handoffNote = note;
+    const saved = state.draft();
+    assert.deepEqual(restoreFromBranch({ getBranch: () => [saved] }), state.data);
+    for (const invalid of [42, false, {}, ["text"]]) {
+      const data = { ...state.data, goal: { ...goal, handoffNote: invalid } };
+      assert.deepEqual(restoreFromBranch({ getBranch: () => [legacy, { ...saved, data }] }), legacy.data);
+    }
+  }
 });
 
 test("anchor recovery requires exact own fields and the latest matching branch identity", () => {
@@ -243,6 +307,21 @@ test("version 1 validates baseline pairs, normalizes absent fields and still req
   assert.equal(goal.initialWorkspaceFp, "original");
 });
 
+test("transitions synchronize elapsed seconds across pauses and every stopping status", () => {
+  for (const status of ["paused", "blocked", "usage_limited", "budget_limited", "complete"] as const) {
+    const state = new SessionState();
+    const goal = state.create(request("task"), 1000);
+    state.transition("paused", 2750);
+    assert.equal(goal.timeUsedSeconds, 1);
+    assert.equal(state.resume({}, 100_000), undefined);
+    assert.equal(goal.timeUsedSeconds, 1);
+    state.transition(status, 102_249);
+    assert.equal(goal.wallPausedAccumMs, 3999);
+    assert.equal(goal.timeUsedSeconds, 3, status);
+    assert.equal(restoreFromBranch({ getBranch: () => [state.draft()] })?.goal?.timeUsedSeconds, 3, status);
+  }
+});
+
 test("wall deadlines include active milliseconds across pauses and never extend the verifier timeout", () => {
   const state = new SessionState();
   const goal = state.create(request("--verify-timeout 2s work"), 1000);
@@ -250,6 +329,7 @@ test("wall deadlines include active milliseconds across pauses and never extend 
   assert.equal(effectiveVerifyDeadlineMs(goal, 1250), 3250);
   goal.wallBudgetSec = 3;
   state.transition("paused", 2751);
+  assert.equal(goal.timeUsedSeconds, 1);
   assert.equal(remainingWallMs(goal, 10_000), 1249);
   assert.equal(state.resume({}, 10_000), undefined);
   assert.equal(effectiveVerifyDeadlineMs(goal, 11_000), 11_249);
@@ -275,6 +355,7 @@ test("restore pauses active goals on resume without charging offline wall time",
     assert.ok(state.goalGeneration > before);
     assert.equal(activeWallSec(state.goal!, 14_461_000), 60, reason);
     assert.equal(state.goal?.wallPausedAccumMs, 60_000);
+    assert.equal(state.goal?.timeUsedSeconds, 60);
     assert.equal(state.goal?.updatedAt, 14_461_000);
     assert.equal(state.goal?.wallStartedAt, 14_461_000);
     const resumeGeneration = state.goalGeneration;

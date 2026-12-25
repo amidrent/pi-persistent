@@ -6,7 +6,7 @@ import test, { after } from "node:test";
 import { runInNewContext } from "node:vm";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ExtensionVirtualModel } from "@earendil-works/pi-coding-agent";
-import { WireAdapter, isUnsupportedDisabledEffort400 } from "../src/model-layer/wire.ts";
+import { WireAdapter, isUnsupportedDisabledEffort400, matchesPersistentModel, resolveRoute } from "../src/model-layer/wire.ts";
 import { registerVirtualModels, resolvePhysicalModel, syncVirtualModelsFromRegistry } from "../src/model-layer/virtual-models.ts";
 import { SessionState } from "../src/state/store.ts";
 import { isRecord } from "../src/types.ts";
@@ -123,6 +123,26 @@ test("Pi WS high → low → persistent → low preserves historical bootstrap a
   assert.equal(fourth.reasoning?.effort, "high");
   assert.deepEqual(wire.ledger.updates.map(u => u.effort), ["low", "disabled", "low"]);
   request("low", user("ordinary"), 4);
+});
+
+test("goal escalation pins the ordinary high baseline and replays the exact effort boundary", () => {
+  const { wire, state, request } = conversation();
+  state.create({ objective: "task", escalatePersistent: true, config: {} }, 0);
+  const first = request("high", user("start"), 0);
+  assert.equal(first.reasoning?.effort, "high");
+  assert.ok(!first.input.some(item => isRecord(item) && item.type === "configuration_update"));
+  state.setPersistent("goal", 1);
+  const second = request("high", user("verification failed"), 1);
+  assert.equal(second.reasoning?.effort, "high");
+  assert.deepEqual(second.input.at(-2), update("disabled"));
+  const boundary = second.input.length - 2;
+  assert.equal(wire.ledger.baseline, "high");
+  assert.deepEqual(wire.ledger.updates, [{ beforeRawIndex: boundary, effort: "disabled" }]);
+  state.transition("complete", 2);
+  const third = request("high", user("ordinary"), 2);
+  assert.deepEqual(third.input[boundary], update("disabled"));
+  assert.deepEqual(third.input.at(-2), update("high"));
+  assert.equal(wire.ledger.baseline, "high");
 });
 
 test("Pi WS first-turn activation, tool result, renewal, repeated turns and two post-compaction requests", () => {
@@ -294,6 +314,42 @@ test("ordinary effort maps off to none and honors provider thinking-level overri
     assert.deepEqual(updates(off), [update("disabled"), update(expected)]);
     assert.equal(off.reasoning?.effort, "medium");
   }
+});
+
+test("persistent model matching accepts only literal case-insensitive IDs or a nonempty trailing-star prefix", () => {
+  const model = { provider: "Lab", id: "Next.1[beta]-fast" };
+  for (const pattern of ["next.1[beta]-FAST", "LAB/next.1[beta]-fast", "lab/NEXT.*", "Next.1[beta]*", "Lab/*"]) {
+    assert.equal(matchesPersistentModel(model, ["ignored", pattern]), true, pattern);
+  }
+  for (const pattern of ["", "*", "Next**", "Next.*-fast", "Lab/*-fast", "*/Next.1[beta]-fast", "Next",
+    "Other/Next*", "Next.1[beta]-f.st", "Next.1[beta]-fast-extra", "^Next.*$"]) {
+    assert.equal(matchesPersistentModel(model, [pattern]), false, pattern);
+  }
+});
+
+test("model patterns reach both route selection and the fifth wire argument without bypassing API or payload checks", () => {
+  const state = new SessionState();
+  state.setPersistent("goal", 0);
+  const patterns = ["next-*"];
+  for (const base of [openai, codex]) {
+    const model = { ...base, id: "Next-1" };
+    const context = ctx(model);
+    const wire = new WireAdapter();
+    const body = { ...payload(), model: model.id };
+    assert.equal(resolveRoute(context), undefined);
+    assert.equal(resolveRoute(context, false, patterns)?.model, model);
+    assert.equal(wire.prepare(body, context, state.persistent, 1), undefined);
+    assert.equal(wire.prepare(payload(), context, state.persistent, 1, patterns), undefined);
+    const modified = wire.prepare(body, context, state.persistent, 1, patterns);
+    assert.ok(modified);
+    assert.deepEqual(updates(modified), [update("disabled")]);
+    assert.equal(wire.lastRequestMeta?.modelId, model.id);
+    assert.equal(wire.prepare(body, context, state.persistent, 2, ["other/*"]), undefined);
+  }
+  assert.equal(state.persistent.deadlineAt, 86_400_000);
+  const foreign = ctx({ ...openai, api: "anthropic-messages", id: "next-1" });
+  foreign.modelRegistry.isUsingOAuth = () => assert.fail("unsupported APIs must not inspect auth");
+  for (const all of [false, true]) assert.equal(resolveRoute(foreign, all, patterns), undefined);
 });
 
 test("idle and ineligible requests are byte-identical, unrelated virtual providers never resolve", () => {

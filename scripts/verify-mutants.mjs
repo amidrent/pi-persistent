@@ -141,6 +141,26 @@ const mutants = [
     from: "    } else if (!shouldMount && this.customFooterToken !== null) {",
     to: "    } else if (!shouldMount && this.customFooterToken !== null && wireEligible) {",
   },
+  {
+    id: "M22", file: "src/harness/errors.ts", test: "loop", name: "hard account quotas stop immediately",
+    from: "return hardQuotaErrors.some(pattern => pattern.test(text));",
+    to: "return Boolean(0) && hardQuotaErrors.some(pattern => pattern.test(text));",
+  },
+  {
+    id: "M23", file: "src/verify/runner.ts", test: "verify", name: "a cached pass is rerun when the post-reuse probe",
+    from: "if (stalePass(result)) {",
+    to: "if (stalePass(result) && Boolean(0)) {",
+  },
+  {
+    id: "M24", file: "src/state/store.ts", test: "parse", name: "transitions synchronize elapsed seconds",
+    from: "goal.timeUsedSeconds = Math.floor(goal.wallPausedAccumMs / 1000);",
+    to: "goal.timeUsedSeconds = 0;",
+  },
+  {
+    id: "M25", file: "src/harness/loop.ts", test: "loop", name: "adaptive escalation links a failed completion",
+    from: "goal.escalatePersistent !== true",
+    to: "goal.escalatePersistent === true",
+  },
 ];
 
 function copyRepository(dir) {

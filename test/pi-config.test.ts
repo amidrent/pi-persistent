@@ -6,13 +6,25 @@ import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
   isOwnedVirtual, resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveCustomFooterEnabled,
-  resolveEffectiveThresholds, resolveVirtualModelLimits, stripJsonComments,
+  resolveEffectiveThresholds, resolvePersistentModelPatterns, resolveVirtualModelLimits, stripJsonComments,
 } from "../src/state/pi-config.ts";
 
 const id = "gpt-6.3-astra";
 const physical = { api: "openai-responses", provider: "openai", id, contextWindow: 1_000_000 } as const;
 const virtual = { ...physical, api: "pi-virtual", id: `${id}-persistent` } as const;
 const auto = { wavesDisabled: false, waveContextPct: "auto" } as const;
+
+test("persistent model patterns read only trimmed nonempty NUL-free strings from the settings array", () => {
+  for (const settings of [undefined, null, [], {}, { piPersistent: true }, { persistentModels: ["m"] },
+    { piPersistent: { persistentModels: "m" } }, { piPersistent: { persistentModels: { m: true } } }]) {
+    assert.deepEqual(resolvePersistentModelPatterns(settings), []);
+  }
+  const patterns = [" Foo/ID ", 42, null, false, {}, [], "", "\t ", "bad\0name", "prefix-*\n"];
+  const settings = { piPersistent: { persistentModels: patterns, customFooter: false } };
+  assert.deepEqual(resolvePersistentModelPatterns(settings), ["Foo/ID", "prefix-*"]);
+  assert.equal(resolveCustomFooterEnabled(settings), false);
+  assert.equal(patterns[0], " Foo/ID ");
+});
 
 test("virtual reserve divergence is explicit for both owned Astra aliases only", () => {
   for (const provider of ["openai", "openai-codex"]) {

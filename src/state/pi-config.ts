@@ -134,6 +134,14 @@ export function resolveCompactionSettings(settings: unknown, model?: Pick<Model<
   };
 }
 
+export function resolvePersistentModelPatterns(settings: unknown): string[] {
+  if (!isRecord(settings) || !isRecord(settings.piPersistent)) return [];
+  const patterns = settings.piPersistent.persistentModels;
+  if (!Array.isArray(patterns)) return [];
+  return patterns.filter((p): p is string => typeof p === "string" && !p.includes("\0"))
+    .map(p => p.trim()).filter(Boolean);
+}
+
 export function resolveCustomFooterEnabled(settings: unknown): boolean {
   return !(isRecord(settings) && isRecord(settings.piPersistent) && settings.piPersistent.customFooter === false);
 }

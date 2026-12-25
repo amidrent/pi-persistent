@@ -66,9 +66,19 @@ Run `pi --list-models astra` to compare the physical and virtual entries. Before
 | `--persistent-deadline 8h`, `--persistent-wire auto` | Set CLI defaults for a fresh session. Saved choices take precedence on restore. |
 | `--persistent-all-openai` | Opt other Responses models into wire handling. Check provider compatibility first. |
 
-`/goal --persistent` enables reasoning for the goal if it was off. Completing, clearing or replacing that goal releases the setting it owns. Pausing retains it. An explicit `/persist on` or selection of a persistent virtual model takes manual ownership. Later goal changes then leave reasoning on. `/persist off` always unlinks it.
+`/goal --persistent` enables reasoning for the goal if it was off. Completing, clearing or replacing that goal releases the setting it owns. Pausing retains it. An explicit `/persist on` or selection of a persistent virtual model takes manual ownership. Later goal changes then leave reasoning on. `/persist off` always unlinks it and cancels future automatic escalation for the current goal, even before the first failure.
 
 Persistent reasoning by itself does not create an autonomous goal. The renewable deadline is separate from the hard `--wall` limit.
+
+To opt in specific compatible Responses models instead of using `--persistent-all-openai`, set `piPersistent.persistentModels` in `~/.pi/agent/settings.json` or a trusted project’s `.pi/settings.json`:
+
+```json
+{
+  "piPersistent": { "persistentModels": ["openai/example-model", "lab-series-*"] }
+}
+```
+
+A pattern matches the model ID, or `provider/id` if it contains a slash. Matching ignores case and is exact unless a single trailing `*` marks a prefix. Bare `*`, internal wildcards and multiple wildcards never match. Patterns are not regular expressions. This adds eligible models without enabling persistent mode or bypassing the Responses API requirement.
 
 ### Footer
 
@@ -116,6 +126,8 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full 10×4 per-task matrix, 4
 
 ## Goals
 
+A **wave** is a fresh context pass inside the same Pi session and branch. Unlike Pi's `/compact`, which asks an LLM to summarize history, a wave rotation deterministically resets the context with zero extra LLM calls and hands the next wave a structured brief: the `<goal_contract>`, latest checkpoint note, bounded Git status, verification evidence, masked-log paths and recent tool statuses. Budgets, counters and workspace files carry across waves.
+
 ```text
 /goal --tokens 250k --wall 4h --verify "npm test" --verify "npm run build" --deliverable "out/report.json" Finish the report
 /goal status
@@ -134,7 +146,9 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full 10×4 per-task matrix, 4
 | Creation flags | Defaults and meaning |
 | --- | --- |
 | `--persistent`, `--no-persistent` | Request linked reasoning or leave manual settings alone. |
+| `--escalate-persistent` | Start at the current effort. On a compatible model, enable goal-owned reasoning after a failed completion check, a failed audit that continues, or entry into wave 2 or later. Use instead of either flag above. |
 | `--verify "command"`, `--deliverable path` | Repeat either. All commands must exit zero and all artifacts must exist and be nonempty. |
+| `--verify-all` | Run all verification commands in order even after a failure. Report each failed command and retain the first failure’s exit code. |
 | `--verify-timeout 120s` | One deadline for fingerprinting, commands, artifact checks and the final fingerprint, capped by the remaining `--wall` time. An exhausted budget wins over a pass. |
 | `--tokens N`, `--wall 2h` | Unlimited by default. Accounting includes tool turns and cache tokens. Pauses and quota waits are excluded from active wall time. |
 | `--wave-turns 0` | No turn-count rotation by default. A positive integer rotates after that many assistant turns, not tool calls. `--max-turns` is an alias; use only one spelling. |
@@ -177,7 +191,7 @@ Pi looks up `compaction.modelOverrides` by **selected** model. If a physical Ast
 
 By default, a long sequence of tool calls can stay in the same wave. `auto` rotates when estimated usage reaches 85% of `contextWindow - reserveTokens`, rounded down. For a 1,000,000-token window with 400,000 reserved, that is **510,000 tokens**. Pi's current settings for the selected model take precedence over the global reserve, then the 16,384-token default. A virtual selection does not use an override for the physical model. If automatic compaction is off or the reserve consumes the whole window, the threshold is 75% of the full window. Unknown usage after compaction does not trigger a context-based wave.
 
-`auto` also rotates when the estimated outgoing provider payload reaches **44 MiB**, even if token usage is unknown after compaction and regardless of `model.inputLimits.maxRequestBytes`. Deferred evidence replies require payload bytes below **48 MiB**. If a provider still rejects a request as too large (HTTP 413, `request_too_large`, or a decoded-body byte limit), Pi Persistent rotates one fresh wave even after Pi's own overflow compaction, then blocks with recovery guidance if the fresh wave repeats or waves are disabled. Persistent sessions without an active goal warn once per compaction window when a request payload reaches roughly 48 MiB, often from retained images.
+`auto` also rotates when the estimated outgoing provider payload reaches **44 MiB**, even if token usage is unknown after compaction and regardless of `model.inputLimits.maxRequestBytes`. Deferred evidence replies require payload bytes below **48 MiB**. If a provider still rejects a request as too large (HTTP 413, `request_too_large`, or a decoded-body byte limit), or if automatic compaction fails for a non-auth/non-quota reason during an active waves-enabled goal, Pi Persistent rotates one fresh wave at the next boundary, then blocks with recovery guidance if the fresh wave repeats or waves are disabled. Persistent sessions without an active goal warn once per compaction window when a request payload reaches roughly 48 MiB, often from retained images.
 
 Saved goals keep their original triggers, including the 1.0.2 defaults of 15 turns and 75%. Change them on resume with `/goal resume --wave-turns 0 --wave-context auto`. This does not reset turn counts or lift exhausted budgets. To opt into the previous behavior for a new goal, pass `--wave-turns 15 --wave-context 75%`.
 
@@ -185,17 +199,19 @@ At the exact turn cap or a context boundary, a successful `update_goal` **last i
 
 ### Surviving compaction
 
+Before a handoff, the agent can call `update_goal({ status: "checkpoint", note: "Parser tests pass; next check the RPC path." })`. The latest note replaces the previous one. Pi trims it, saves up to 2,048 characters in the goal and includes it in subsequent compaction contracts and wave handoffs. `/goal status` shows a short preview. A checkpoint neither requests completion nor cancels a pending blocker. Keep secrets out of notes.
+
 Native compaction saves an immutable `<goal_contract>` for an unfinished goal, including when paused. It contains the objective, checks, deliverables, budget usage and latest verification evidence. Pi Persistent injects it only during active pursuit, after retained messages and hidden guards whose `details.compactionId` identifies this boundary. A reload, restart, resume, fork or `/tree` pauses an active goal without charging offline wall time; use `/goal resume` to continue. `/tree` appends nothing until `/reload`, which flushes the frozen paused snapshot. Restart, fork and `/tree` recover only the selected branch's matching anchor. Manual `/compact` while a turn is running aborts the active turn and pauses the goal; resume with `/goal resume`. A new wave supersedes it. If persistence fails, the session can still use the in-memory copy, but recovery after restart or reload is not guaranteed.
 
 Wave handoffs carry the same evidence. Both can include up to five recent masked-log paths and a short index of up to ten tool calls, prioritizing unresolved ones. The index contains only tool names, call IDs and statuses, never arguments or output. Recheck the files and rerun relevant checks before relying on past results.
 
 ### Verification and privacy
 
-`--verify` runs trusted shell commands with your permissions in the workspace. Commands can run more than once. Keep them repeatable and keep secrets out of goals, commands and logs. The extension stops at the first failed command, captures up to 1 MiB of combined output and checks artifacts **after** commands finish. Deliverable paths must be relative and stay inside the workspace, including nested symbolic links.
+`--verify` runs any arbitrary POSIX shell command (`sh -c "<command>"`) with your permissions in the workspace — not just `npm` (for example `pytest -q`, `cargo test`, `go test ./...`, `make check`, or custom verification scripts). Any command exiting `0` passes; non-zero fails. Commands can run more than once. Keep them repeatable and keep secrets out of goals, commands and logs. By default the first failed command stops the sequence. With `--verify-all`, later commands still run unless the shared deadline expires, verification is cancelled or process cleanup fails. Both modes capture up to 1 MiB of combined output and check artifacts **after** commands finish. Deliverable paths must be relative and stay inside the workspace, including nested symbolic links.
 
 The SHA-256 fingerprint covers Git state and changed content, or a sorted walk outside Git, plus explicitly listed artifacts even when ignored by Git. Files over 10 MiB, walks over 20,000 entries and other incomplete observations disable reuse of both passes and failures. Name ignored inputs explicitly when they affect a check. External services are outside the fingerprint. Resume a blocked goal to retry after a change outside the workspace.
 
-Masking shortens top-level shell and unstructured text observations. It preserves `bash` and `powershell` structured results and skips `read`, nested tool calls and other structured results. Shortened text keeps up to 20 leading and 35 trailing lines, with UTF-8-safe byte trimming. Full logs are private files under `<os.tmpdir()>/pi-persistent-logs/<sessionId>/` outside the workspace. Very small limits can omit the path from the shortened observation. Recent paths can still appear in goal snapshots and model context. Logs may contain sensitive output and remain until removed or cleaned by the operating system.
+Masking shortens top-level shell and unstructured text observations. It preserves `bash` and `powershell` structured results and skips `read`, nested tool calls and other structured results. Shortened text keeps up to 20 leading and 35 trailing lines, with UTF-8-safe byte trimming. Full logs are private files under `<os.tmpdir()>/pi-persistent-logs/<sessionId>/` outside the workspace. Very small limits can omit the path from the shortened observation. Recent paths can still appear in goal snapshots and model context. Logs may contain sensitive output. At session start, Pi Persistent tries to remove other private session directories only when the directory and all its files are older than seven days. This is not a retention guarantee.
 
 ### Cancellation and RPC
 
@@ -218,12 +234,12 @@ npm install --no-save --no-package-lock --include=dev \
   @earendil-works/pi-ai@1.10.0 @earendil-works/pi-tui@1.10.0 typebox@1.3.27
 npm run typecheck
 npm test
-node --test --experimental-test-coverage dist-test/test/{controls,invariants,loop,masking,parse,pbt,pi-config,render,verify,wire}.test.js
+node --test --experimental-test-coverage dist-test/test/{controls,harness-helpers,invariants,loop,masking,parse,pbt,pi-config,render,verify,wire}.test.js
 npm run check
 npm run test:mutants
 ```
 
-The load check intentionally searches for a nonexistent model. The mutation runner checks 21 mutations in a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. Tests use TAP on Node 22 and 24 and probe alternate executable directories when `/tmp` is mounted `noexec`.
+The load check intentionally searches for a nonexistent model. The mutation runner checks 25 mutations in a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. Tests use TAP on Node 22 and 24 and probe alternate executable directories when `/tmp` is mounted `noexec`.
 
 ### CI and publishing
 

@@ -27,10 +27,13 @@ export function renderCompactGoalContract(goal: GoalState, extras: ContractExtra
       activeSeconds: activeWallSec(goal), wallLimitSeconds: goal.wallBudgetSec,
       wave: goal.currentWave, maxWaves: goal.maxWaves || null,
       ...verification,
+      handoffNote: goal.handoffNote?.slice(0, 2048) || undefined,
       maskedLogs: maskedLogs?.length ? maskedLogs : undefined,
       recentTools: extras.recentTools?.length ? extras.recentTools : undefined,
     }),
     "Choose the next unfinished step. Check every required outcome against current evidence before calling update_goal with status complete.",
+    'Before compaction or a wave change, use update_goal({ status: "checkpoint", note }) to save proven progress, ruled-out hypotheses and next steps.',
+    "Before calling update_goal with status complete, check git status and remove any temporary or scratch files you created.",
     "After compaction, re-read files and rerun relevant checks. If an external blocker or missing user decision prevents authorized progress, " +
       "call update_goal with status blocked and a concrete reason. Never use blocked for fixable test or build failures while authorized steps remain.",
     "</goal_contract>",
