@@ -70,6 +70,16 @@ Run `pi --list-models astra` to compare the physical and virtual entries. Before
 
 Persistent reasoning by itself does not create an autonomous goal. The renewable deadline is separate from the hard `--wall` limit.
 
+To opt in specific compatible Responses models instead of using `--persistent-all-openai`, set `piPersistent.persistentModels` in `~/.pi/agent/settings.json` or a trusted project’s `.pi/settings.json`:
+
+```json
+{
+  "piPersistent": { "persistentModels": ["openai/example-model", "lab-series-*"] }
+}
+```
+
+A pattern matches the model ID, or `provider/id` if it contains a slash. Matching ignores case and is exact unless a single trailing `*` marks a prefix. Bare `*`, internal wildcards and multiple wildcards never match. Patterns are not regular expressions. This adds eligible models without enabling persistent mode or bypassing the Responses API requirement.
+
 ### Footer
 
 While persistent mode is active on a wire-eligible model in the interactive TUI, Pi Persistent mounts a compact Codex-style footer: working directory, git branch and session name on the first line; usage, cache, cost, context and compaction indicators with `${displayModelId} • persistent` on the second; and a third line only for an active goal or non-empty extension statuses. Deactivating persistent mode, switching to a wire-ineligible model, or reloading restores Pi's built-in footer. RPC, print and JSON modes keep Pi's built-in footer and `Persistent` status text.
@@ -136,6 +146,7 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full 10×4 per-task matrix, 4
 | `--persistent`, `--no-persistent` | Request linked reasoning or leave manual settings alone. |
 | `--escalate-persistent` | Start at the current effort. On a compatible model, enable goal-owned reasoning after a failed completion check, a failed audit that continues, or entry into wave 2 or later. Use instead of either flag above. |
 | `--verify "command"`, `--deliverable path` | Repeat either. All commands must exit zero and all artifacts must exist and be nonempty. |
+| `--verify-all` | Run all verification commands in order even after a failure. Report each failed command and retain the first failure’s exit code. |
 | `--verify-timeout 120s` | One deadline for fingerprinting, commands, artifact checks and the final fingerprint, capped by the remaining `--wall` time. An exhausted budget wins over a pass. |
 | `--tokens N`, `--wall 2h` | Unlimited by default. Accounting includes tool turns and cache tokens. Pauses and quota waits are excluded from active wall time. |
 | `--wave-turns 0` | No turn-count rotation by default. A positive integer rotates after that many assistant turns, not tool calls. `--max-turns` is an alias; use only one spelling. |
@@ -194,11 +205,11 @@ Wave handoffs carry the same evidence. Both can include up to five recent masked
 
 ### Verification and privacy
 
-`--verify` runs trusted shell commands with your permissions in the workspace. Commands can run more than once. Keep them repeatable and keep secrets out of goals, commands and logs. The extension stops at the first failed command, captures up to 1 MiB of combined output and checks artifacts **after** commands finish. Deliverable paths must be relative and stay inside the workspace, including nested symbolic links.
+`--verify` runs trusted shell commands with your permissions in the workspace. Commands can run more than once. Keep them repeatable and keep secrets out of goals, commands and logs. By default the first failed command stops the sequence. With `--verify-all`, later commands still run unless the shared deadline expires, verification is cancelled or process cleanup fails. Both modes capture up to 1 MiB of combined output and check artifacts **after** commands finish. Deliverable paths must be relative and stay inside the workspace, including nested symbolic links.
 
 The SHA-256 fingerprint covers Git state and changed content, or a sorted walk outside Git, plus explicitly listed artifacts even when ignored by Git. Files over 10 MiB, walks over 20,000 entries and other incomplete observations disable reuse of both passes and failures. Name ignored inputs explicitly when they affect a check. External services are outside the fingerprint. Resume a blocked goal to retry after a change outside the workspace.
 
-Masking shortens top-level shell and unstructured text observations. It preserves `bash` and `powershell` structured results and skips `read`, nested tool calls and other structured results. Shortened text keeps up to 20 leading and 35 trailing lines, with UTF-8-safe byte trimming. Full logs are private files under `<os.tmpdir()>/pi-persistent-logs/<sessionId>/` outside the workspace. Very small limits can omit the path from the shortened observation. Recent paths can still appear in goal snapshots and model context. Logs may contain sensitive output and remain until removed or cleaned by the operating system.
+Masking shortens top-level shell and unstructured text observations. It preserves `bash` and `powershell` structured results and skips `read`, nested tool calls and other structured results. Shortened text keeps up to 20 leading and 35 trailing lines, with UTF-8-safe byte trimming. Full logs are private files under `<os.tmpdir()>/pi-persistent-logs/<sessionId>/` outside the workspace. Very small limits can omit the path from the shortened observation. Recent paths can still appear in goal snapshots and model context. Logs may contain sensitive output. At session start, Pi Persistent tries to remove other private session directories only when the directory and all its files are older than seven days. This is not a retention guarantee.
 
 ### Cancellation and RPC
 
@@ -226,7 +237,7 @@ npm run check
 npm run test:mutants
 ```
 
-The load check intentionally searches for a nonexistent model. The mutation runner checks 21 mutations in a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. Tests use TAP on Node 22 and 24 and probe alternate executable directories when `/tmp` is mounted `noexec`.
+The load check intentionally searches for a nonexistent model. The mutation runner checks 25 mutations in a disposable copy, requires a green baseline and accepts a kill only when the expected assertion fails in a compiled test. The CLI and RPC tests use temporary profiles and only loopback HTTP. No hosted model credentials are required. Tests use TAP on Node 22 and 24 and probe alternate executable directories when `/tmp` is mounted `noexec`.
 
 ### CI and publishing
 

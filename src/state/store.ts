@@ -114,6 +114,7 @@ const goalFields: Record<keyof GoalState, Check> = {
   handoffNote: missingOr(nullableText),
   status: oneOf("active", "paused", "blocked", "usage_limited", "budget_limited", "complete"),
   verifyCmds: v => Array.isArray(v) && v.every(text),
+  verifyAll: missingOr(flag),
   deliverables: v => Array.isArray(v) && v.every(p => typeof p === "string" && validDeliverablePath(p)),
   verifyTimeoutSec: validDuration, tokenBudget: optional(positive), wallBudgetSec: optional(validDuration),
   wavesDisabled: flag, maxTurnsPerWave: count, maxWaves: count,

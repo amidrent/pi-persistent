@@ -4342,6 +4342,28 @@ test("custom footer mounts on TUI persistent activation and unmounts on /persist
   }
 });
 
+test("live model allowlist controls escalation, footer, status and request encoding together", async t => {
+  const h = new Host(t, "tui");
+  const other = { ...model, id: "Next-fast" };
+  h.ctx.model = other;
+  h.settings = { piPersistent: { persistentModels: [" OPENAI/next-* "] } };
+  await h.command("--escalate-persistent --verify false task");
+  assert.equal((await h.update()).isError, true);
+  assert.equal(h.state.persistent.origin, "goal");
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  await h.command("status", "persist");
+  assert.match(h.notices.at(-1)!, /Persistent on \(goal\) · sk-api/);
+  const payload = { model: other.id, input: [{ role: "user", content: "work" }], reasoning: { effort: "high" } };
+  assert.match(JSON.stringify(h.request(payload)), /"effort":"disabled"/);
+  h.settings = { piPersistent: { persistentModels: ["other/next-*"] } };
+  h.loop.refreshStatusBar(h.ctx);
+  assert.deepEqual(h.footerCalls, ["mount", "unmount"]);
+  assert.match(h.statuses.at(-1)![1]!, /Persistent \(inactive\)/);
+  assert.equal(h.request(payload), undefined);
+  await h.command("status", "persist");
+  assert.match(h.notices.at(-1)!, /non-astra.*\nWire auto · passthrough/);
+});
+
 test("custom footer unmounts on wire-ineligible model switch", async t => {
   const h = new Host(t, "tui");
   await h.command("on", "persist");

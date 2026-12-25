@@ -97,7 +97,7 @@ function words(source: string): Word[] {
 }
 
 type Option = (request: GoalRequest, value: string) => void;
-const booleanFlags = new Set(["persistent", "no-persistent", "escalate-persistent", "no-waves", "replace"]);
+const booleanFlags = new Set(["persistent", "no-persistent", "escalate-persistent", "verify-all", "no-waves", "replace"]);
 const resumeFlags = new Set(["wall", "tokens", "waves", "no-waves", "wave-turns", "max-turns", "wave-context"]);
 const repeated = new Set(["verify", "deliverable"]);
 
@@ -107,6 +107,7 @@ const options = new Map<string, Option>([
   ["escalate-persistent", r => { r.escalatePersistent = true; }],
   ["replace", r => { r.replace = true; }],
   ["verify", (r, v) => { (r.config.verifyCmds ??= []).push(v); }],
+  ["verify-all", r => { r.config.verifyAll = true; }],
   ["verify-timeout", (r, v) => { r.config.verifyTimeoutSec = duration(v); }],
   ["deliverable", (r, v) => {
     if (!validDeliverablePath(v)) throw new Error("Use a relative workspace path without '..' segments.");

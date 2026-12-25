@@ -465,7 +465,7 @@ function directOptions(root: string, baseUrl: string, extra?: Observer | "codemo
   return { args: extensionArgs(root, extra), sessionFile };
 }
 
-async function fixture(t: TestContext, direct = false, extra?: Observer | "codemode") {
+async function fixture(t: TestContext, direct = false, extra?: Observer | "codemode" | "allowlist") {
   const { root, profile, cwd, env, run } = sandbox();
   const local = new LocalResponses();
   let rpc: Rpc | undefined;
@@ -479,17 +479,22 @@ async function fixture(t: TestContext, direct = false, extra?: Observer | "codem
     }
   });
   const baseUrl = await local.start();
-  if (direct) {
+  if (direct && extra !== "allowlist") {
     rpc = new Rpc(cwd, env, local, directOptions(root, baseUrl, extra));
     return rpc;
   }
   const models = [{ id: physical, reasoning: true, contextWindow: 128000,
     compat: { supportsMidConvoEffort: true, supportsMidConvoSystemMessages: true } }];
+  const settings: Json = { retry: { enabled: false } };
+  if (extra === "allowlist") {
+    models.push({ ...models[0], id: "lab-series-1" }, { ...models[0], id: "unlisted" });
+    settings.piPersistent = { persistentModels: ["OPENAI/lab-series-*"] };
+  }
   const provider = { api: "openai-responses", apiKey: "local-only", baseUrl, models };
   writeFileSync(path.join(profile, "models.json"), JSON.stringify({ providers: {
     openai: provider, "openai-codex": { ...provider, api: "openai-codex-responses" },
   } }));
-  writeFileSync(path.join(profile, "settings.json"), JSON.stringify({ retry: { enabled: false } }));
+  writeFileSync(path.join(profile, "settings.json"), JSON.stringify(settings));
   // Exercise the distribution without local node_modules or a developer profile.
   const pkg = path.join(root, "package");
   mkdirSync(pkg);
@@ -716,6 +721,30 @@ test("Pi RPC /persist on emits pi-persistent setStatus retaining Persistent", as
     event.statusKey === "pi-persistent");
   assert.ok(updates.length > 0, JSON.stringify(rpc.events.slice(-12)));
   assert.ok(updates.some(event => event.statusText === "Persistent"), JSON.stringify(updates));
+  rpc.checkClean();
+});
+
+test("installed Pi RPC honors the model allowlist and verify-all without opting in other Responses IDs", async t => {
+  const rpc = await fixture(t, false, "allowlist");
+  await rpc.call("set_model", { provider: "openai", modelId: "lab-series-1" });
+  await rpc.command("/persist on");
+  assert.match(rpc.notices.at(-1)!, /Persistent on \(manual\) · sk-api/);
+  const requests = await rpc.run(
+    "/goal --verify-all --no-progress 1 --verify 'exit 5' --verify 'echo ran > later' --verify 'exit 7' task", ["text"]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].model, "lab-series-1");
+  assert.ok(requests[0].input.some(item => item.type === "configuration_update" && isRecord(item.reasoning) &&
+    item.reasoning.effort === "disabled"));
+  assert.match(JSON.stringify(requests[0].input), /<persistent_mode>/);
+  assert.equal(readFileSync(path.join(rpc.cwd, "later"), "utf8"), "ran\n");
+  assert.equal(rpc.state.goal?.verifyAll, true);
+  assert.equal(rpc.state.goal?.status, "blocked");
+  assert.equal(rpc.state.goal?.lastVerifyExitCode, 5);
+  assert.match(rpc.state.goal!.lastVerifySummary!, /^Command 1 failed.*code 5.*\nCommand 3 failed.*code 7/);
+  await rpc.call("set_model", { provider: "openai", modelId: "unlisted" });
+  const [other] = await rpc.run("ordinary", ["text"]);
+  assert.equal(other.model, "unlisted");
+  assert.doesNotMatch(JSON.stringify(other.input), /<persistent_mode>|"effort":"disabled"/);
   rpc.checkClean();
 });
 

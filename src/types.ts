@@ -16,6 +16,7 @@ export interface PersistentState {
 }
 
 export interface VerificationConfig {
+  verifyAll?: boolean;
   verifyCmds: string[];
   deliverables: string[];
   verifyTimeoutSec: number;

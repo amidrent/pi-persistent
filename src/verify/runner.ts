@@ -11,15 +11,18 @@ const CLEANUP_MS = 1500;
 const CONFIRM_MS = 300;
 const unavailable: Fingerprint = { fp: "", complete: false, reason: "Not computed" };
 
-export interface VerificationResult {
-  passed: boolean;
-  cached: boolean;
+interface CommandOutcome {
   timedOut: boolean;
   cancelled: boolean;
   exitCode: number;
   signal: NodeJS.Signals | null;
   spawnError: string | null;
   cleanupErr: string | null;
+}
+
+export interface VerificationResult extends CommandOutcome {
+  passed: boolean;
+  cached: boolean;
   failedCommandIndex: number | null;
   failedCommand: string | null;
   preFp: Fingerprint;
@@ -41,10 +44,13 @@ export interface VerificationRunOptions {
   deadlineMs?: number;
 }
 
+function emptyOutcome(): CommandOutcome {
+  return { timedOut: false, cancelled: false, exitCode: 0, signal: null, spawnError: null, cleanupErr: null };
+}
+
 function emptyResult(): VerificationResult {
   return {
-    passed: false, cached: false, timedOut: false, cancelled: false,
-    exitCode: 0, signal: null, spawnError: null, cleanupErr: null,
+    ...emptyOutcome(), passed: false, cached: false,
     failedCommandIndex: null, failedCommand: null,
     preFp: unavailable, postFp: unavailable,
     output: "", summary: "", tail: "", normalizedTail: "", errorHash: "",
@@ -122,7 +128,7 @@ function armDeadline(deadlineMs: number, expire: () => void): () => void {
   return () => clearTimeout(timer);
 }
 
-async function supervise(child: ChildProcess, budget: Deadline, result: VerificationResult): Promise<void> {
+async function supervise(child: ChildProcess, budget: Deadline, result: CommandOutcome): Promise<void> {
   let cleanup: Promise<string | null> | undefined;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   let release: () => void;
@@ -170,7 +176,7 @@ async function supervise(child: ChildProcess, budget: Deadline, result: Verifica
   }
 }
 
-function commandFailure(result: VerificationResult): string | undefined {
+function commandFailure(result: CommandOutcome): string | undefined {
   if (result.cleanupErr) return result.cleanupErr;
   if (result.cancelled) return "Verification cancelled";
   if (result.timedOut) return "Verification timed out";
@@ -190,20 +196,31 @@ interface Run {
 async function runCommand(run: Run, cmd: string, index: number): Promise<boolean> {
   const { budget, result, output, cwd } = run;
   checkTime(budget);
+  const outcome = emptyOutcome();
   try {
     const child = spawn("sh", ["-c", cmd], { cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.on("data", output.write);
     child.stderr.on("data", output.write);
-    await supervise(child, budget, result);
+    await supervise(child, budget, outcome);
   } catch (error) {
-    result.spawnError = (error as Error).message;
+    outcome.spawnError = (error as Error).message;
   }
-  if (Date.now() >= budget.deadlineMs) result.timedOut = true;
-  const failure = commandFailure(result);
+  if (Date.now() >= budget.deadlineMs) outcome.timedOut = true;
+  result.timedOut ||= outcome.timedOut;
+  result.cancelled ||= outcome.cancelled;
+  result.cleanupErr ??= outcome.cleanupErr;
+  const failure = commandFailure(outcome);
   if (!failure) return true;
-  result.failedCommandIndex = index;
-  result.failedCommand = cmd;
-  result.summary = `Command ${index + 1} failed. ${failure}. Ran ${JSON.stringify(cmd)}.`;
+  if (result.failedCommandIndex === null) {
+    result.failedCommandIndex = index;
+    result.failedCommand = cmd;
+    result.signal = outcome.signal;
+    result.spawnError = outcome.spawnError;
+    // Interrupted and unstarted shells need a synthetic code in finalize, not the close event's code.
+    result.exitCode = outcome.cancelled || outcome.timedOut || outcome.spawnError ? 0 : outcome.exitCode;
+  }
+  const line = `Command ${index + 1} failed. ${failure}. Ran ${JSON.stringify(cmd)}.`;
+  result.summary = [result.summary, line].filter(Boolean).join("\n");
   return false;
 }
 
@@ -244,7 +261,8 @@ async function check(run: Run, config: VerificationConfig, cache?: Cache): Promi
   result.preFp = await computeWorkspaceFingerprint(cwd, config.deliverables, budget);
   if (!reuse(result, cache)) {
     for (const [index, cmd] of config.verifyCmds.entries()) {
-      if (!await runCommand(run, cmd, index)) break;
+      const ok = await runCommand(run, cmd, index);
+      if (!ok && (!config.verifyAll || result.timedOut || result.cancelled || result.cleanupErr)) break;
     }
   }
   if (result.timedOut || result.cancelled || result.cleanupErr) return;
@@ -271,10 +289,12 @@ function finalize(run: Run): VerificationResult {
     result.summary = "PASS";
     return result;
   }
-  if (result.cancelled) result.exitCode = 130;
-  else if (result.timedOut) result.exitCode = 124;
-  else if (result.spawnError) result.exitCode = 127;
-  else result.exitCode ||= 1;
+  if (result.exitCode === 0) {
+    if (result.spawnError) result.exitCode = 127;
+    else if (result.cancelled) result.exitCode = 130;
+    else if (result.timedOut) result.exitCode = 124;
+    else result.exitCode = 1;
+  }
   result.tail ||= outputTail([result.output, result.summary].join("\n"));
   result.normalizedTail = normalizeErrorTail(result.tail);
   result.errorHash ||= errorHash(result.preFp.fp, result.exitCode, result.normalizedTail);
@@ -297,7 +317,7 @@ export async function runVerification(
       result.timedOut = error.timedOut;
       result.cancelled = !error.timedOut;
     }
-    result.summary = (error as Error).message;
+    result.summary = [result.summary, (error as Error).message].filter(Boolean).join("\n");
   }
   return finalize(run);
 }

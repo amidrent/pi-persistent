@@ -10,7 +10,7 @@ import {
   CONTRACT_ANCHOR_TYPE, EVENT_TYPE, STATE_TYPE, WAVE_SOURCE, type BudgetReason, type GoalEventKind,
   type GoalState, type PersistedContractAnchor, type ToolActivityEntry,
 } from "../types.ts";
-import { resolveCustomFooterEnabled, resolveEffectiveThresholds } from "../state/pi-config.ts";
+import { resolveCustomFooterEnabled, resolveEffectiveThresholds, resolvePersistentModelPatterns } from "../state/pi-config.ts";
 import { activeWallSec, effectiveVerifyDeadlineMs, hardLimit, remainingWallMs, restoreContractAnchor, SessionState } from "../state/store.ts";
 import { anchorDigest } from "../model-layer/controls.ts";
 import { syncVirtualModelsFromRegistry } from "../model-layer/virtual-models.ts";
@@ -123,7 +123,8 @@ export class GoalLoop implements LoopHost {
 
   escalateToPersistent(ctx: Ctx, goal: GoalState, reason: string): boolean {
     if (goal.status !== "active" || goal.escalatePersistent !== true || this.state.persistent.enabled) return false;
-    const route = resolveRoute({ model: ctx.model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" }, this.wire.allOpenAI);
+    const route = resolveRoute({ model: ctx.model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" },
+      this.wire.allOpenAI, resolvePersistentModelPatterns(this.pi.getSettings?.()));
     if (route === undefined) return false;
     this.state.setPersistent("goal");
     this.isolatedWireGoalId = null;
@@ -264,7 +265,8 @@ export class GoalLoop implements LoopHost {
     const { persistent, goal } = this.state;
     if (persistent.enabled !== true) return false;
     if (persistent.origin === "goal" && (this.isDeferredGoal(goal) || this.isolatedWireGoalId === goal?.id)) return false;
-    return resolveRoute({ model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" }, this.wire.allOpenAI) !== undefined;
+    return resolveRoute({ model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" },
+      this.wire.allOpenAI, resolvePersistentModelPatterns(this.pi.getSettings?.())) !== undefined;
   }
 
   private shouldMountCustomFooter(ctx: Ctx, model: Model<Api> | undefined): boolean {
@@ -288,7 +290,8 @@ export class GoalLoop implements LoopHost {
     this.footerContext = ctx;
     this.footerModel = model;
     const routeCtx = { model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" as const };
-    const wireEligible = resolveRoute(routeCtx, this.wire.allOpenAI) !== undefined;
+    const wireEligible = resolveRoute(routeCtx, this.wire.allOpenAI,
+      resolvePersistentModelPatterns(this.pi.getSettings?.())) !== undefined;
     const shouldMount = this.shouldMountCustomFooter(ctx, model);
     if (shouldMount && this.customFooterToken === null) {
       const token = Symbol("pi-persistent-footer");
@@ -1244,7 +1247,8 @@ export class GoalLoop implements LoopHost {
     this.activeTriggerKey = null;
     const { persistent, goal } = this.state;
     const inactive = persistent.origin === "goal" && (this.isDeferredGoal(goal) || this.isolatedWireGoalId === goal?.id);
-    const modified = this.wire.prepare(payload, ctx, inactive ? { ...persistent, enabled: false, origin: null } : persistent);
+    const modified = this.wire.prepare(payload, ctx, inactive ? { ...persistent, enabled: false, origin: null } : persistent,
+      Date.now(), resolvePersistentModelPatterns(this.pi.getSettings?.()));
     const estimatedBytes = estimatePayloadBytes(modified ?? payload);
     this.lastPayloadBytes = estimatedBytes;
     if (persistent.enabled && !this.goalActiveForCurrentRun(this.state.goal) &&

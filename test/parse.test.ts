@@ -90,6 +90,23 @@ test("full option vocabulary, quoted shell arguments and literal objectives", ()
   });
 });
 
+test("verify-all is an optional creation flag, preserved and validated on goal restore", () => {
+  for (const args of ["--verify-all=1 work", "--verify-all --verify-all work", "resume --verify-all"]) {
+    assert.equal(parseGoal(args).kind, "error", args);
+  }
+  const state = new SessionState();
+  const legacy = state.create(request("--verify false task"));
+  assert.equal(Object.hasOwn(legacy, "verifyAll"), false);
+  assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+  const parsed = request("--verify false --verify-all --verify true task");
+  assert.deepEqual(parsed.config, { verifyAll: true, verifyCmds: ["false", "true"] });
+  const goal = state.create(parsed);
+  assert.equal(goal.verifyAll, true);
+  assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+  const data = { ...state.data, goal: { ...goal, verifyAll: "true" } };
+  assert.equal(restoreFromBranch({ getBranch: () => [{ ...state.draft(), data }] }), undefined);
+});
+
 test("invalid flags, durations, paths and empty commands fail without throwing", () => {
   const invalid = [
     "--tokens 0", "--tokens -4", "--tokens 1e9", "--wall -1", "--wall 1z", "--waves -1", "--mask-bytes -1",
@@ -288,6 +305,21 @@ test("version 1 validates baseline pairs, normalizes absent fields and still req
     assert.equal(restore({ [key]: undefined }), undefined, key);
   }
   assert.equal(goal.initialWorkspaceFp, "original");
+});
+
+test("transitions synchronize elapsed seconds across pauses and every stopping status", () => {
+  for (const status of ["paused", "blocked", "usage_limited", "budget_limited", "complete"] as const) {
+    const state = new SessionState();
+    const goal = state.create(request("task"), 1000);
+    state.transition("paused", 2750);
+    assert.equal(goal.timeUsedSeconds, 1);
+    assert.equal(state.resume({}, 100_000), undefined);
+    assert.equal(goal.timeUsedSeconds, 1);
+    state.transition(status, 102_249);
+    assert.equal(goal.wallPausedAccumMs, 3999);
+    assert.equal(goal.timeUsedSeconds, 3, status);
+    assert.equal(restoreFromBranch({ getBranch: () => [state.draft()] })?.goal?.timeUsedSeconds, 3, status);
+  }
 });
 
 test("wall deadlines include active milliseconds across pauses and never extend the verifier timeout", () => {
