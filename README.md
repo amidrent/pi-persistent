@@ -126,6 +126,8 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full 10×4 per-task matrix, 4
 
 ## Goals
 
+A **wave** is a fresh context pass inside the same Pi session and branch. Unlike Pi's `/compact`, which asks an LLM to summarize history, a wave rotation deterministically resets the context with zero extra LLM calls and hands the next wave a structured brief: the `<goal_contract>`, latest checkpoint note, bounded Git status, verification evidence, masked-log paths and recent tool statuses. Budgets, counters and workspace files carry across waves.
+
 ```text
 /goal --tokens 250k --wall 4h --verify "npm test" --verify "npm run build" --deliverable "out/report.json" Finish the report
 /goal status
@@ -189,7 +191,7 @@ Pi looks up `compaction.modelOverrides` by **selected** model. If a physical Ast
 
 By default, a long sequence of tool calls can stay in the same wave. `auto` rotates when estimated usage reaches 85% of `contextWindow - reserveTokens`, rounded down. For a 1,000,000-token window with 400,000 reserved, that is **510,000 tokens**. Pi's current settings for the selected model take precedence over the global reserve, then the 16,384-token default. A virtual selection does not use an override for the physical model. If automatic compaction is off or the reserve consumes the whole window, the threshold is 75% of the full window. Unknown usage after compaction does not trigger a context-based wave.
 
-`auto` also rotates when the estimated outgoing provider payload reaches **44 MiB**, even if token usage is unknown after compaction and regardless of `model.inputLimits.maxRequestBytes`. Deferred evidence replies require payload bytes below **48 MiB**. If a provider still rejects a request as too large (HTTP 413, `request_too_large`, or a decoded-body byte limit), Pi Persistent rotates one fresh wave even after Pi's own overflow compaction, then blocks with recovery guidance if the fresh wave repeats or waves are disabled. Persistent sessions without an active goal warn once per compaction window when a request payload reaches roughly 48 MiB, often from retained images.
+`auto` also rotates when the estimated outgoing provider payload reaches **44 MiB**, even if token usage is unknown after compaction and regardless of `model.inputLimits.maxRequestBytes`. Deferred evidence replies require payload bytes below **48 MiB**. If a provider still rejects a request as too large (HTTP 413, `request_too_large`, or a decoded-body byte limit), or if automatic compaction fails for a non-auth/non-quota reason during an active waves-enabled goal, Pi Persistent rotates one fresh wave at the next boundary, then blocks with recovery guidance if the fresh wave repeats or waves are disabled. Persistent sessions without an active goal warn once per compaction window when a request payload reaches roughly 48 MiB, often from retained images.
 
 Saved goals keep their original triggers, including the 1.0.2 defaults of 15 turns and 75%. Change them on resume with `/goal resume --wave-turns 0 --wave-context auto`. This does not reset turn counts or lift exhausted budgets. To opt into the previous behavior for a new goal, pass `--wave-turns 15 --wave-context 75%`.
 
@@ -205,7 +207,7 @@ Wave handoffs carry the same evidence. Both can include up to five recent masked
 
 ### Verification and privacy
 
-`--verify` runs trusted shell commands with your permissions in the workspace. Commands can run more than once. Keep them repeatable and keep secrets out of goals, commands and logs. By default the first failed command stops the sequence. With `--verify-all`, later commands still run unless the shared deadline expires, verification is cancelled or process cleanup fails. Both modes capture up to 1 MiB of combined output and check artifacts **after** commands finish. Deliverable paths must be relative and stay inside the workspace, including nested symbolic links.
+`--verify` runs any arbitrary POSIX shell command (`sh -c "<command>"`) with your permissions in the workspace — not just `npm` (for example `pytest -q`, `cargo test`, `go test ./...`, `make check`, or custom verification scripts). Any command exiting `0` passes; non-zero fails. Commands can run more than once. Keep them repeatable and keep secrets out of goals, commands and logs. By default the first failed command stops the sequence. With `--verify-all`, later commands still run unless the shared deadline expires, verification is cancelled or process cleanup fails. Both modes capture up to 1 MiB of combined output and check artifacts **after** commands finish. Deliverable paths must be relative and stay inside the workspace, including nested symbolic links.
 
 The SHA-256 fingerprint covers Git state and changed content, or a sorted walk outside Git, plus explicitly listed artifacts even when ignored by Git. Files over 10 MiB, walks over 20,000 entries and other incomplete observations disable reuse of both passes and failures. Name ignored inputs explicitly when they affect a check. External services are outside the fingerprint. Resume a blocked goal to retry after a change outside the workspace.
 
