@@ -1004,18 +1004,8 @@ export class GoalLoop implements LoopHost {
     }
   }
 
-  private async continueGoal(at: Settlement): Promise<Decision> {
+  private continueGoal(at: Settlement): BoundaryResult {
     const { goal, ctx } = at;
-    const generation = this.state.goalGeneration;
-    if (this.waveDue(goal, ctx)) {
-      if (at.allowCompact === false) {
-        if (waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
-        this.state.forceWaveNextTurn = true;
-      } else {
-        const rotated = await this.rotate(at);
-        if (rotated || generation !== this.state.goalGeneration || ctx.hasPendingMessages()) return rotated;
-      }
-    }
     goal.continuationsInWave++;
     goal.totalContinuations++;
     goal.updatedAt = Date.now();
@@ -1061,27 +1051,44 @@ export class GoalLoop implements LoopHost {
     if (startGen !== this.state.goalGeneration || lostIdle(at)) return undefined;
     if (result === "limit") return this.limit(at, hardLimit(goal) ?? "wall");
     if (this.yieldToInput(at, turn)) return undefined;
-    if (result === "cancelled") return at.event && this.state.forceWaveNextTurn ? this.continueGoal(at) : undefined;
-    this.accountTurn(goal, turn);
+    if (result === "cancelled") {
+      if (!at.event || !this.state.forceWaveNextTurn) return undefined;
+    } else {
+      this.accountTurn(goal, turn);
+    }
     return this.afterAudit(at, result);
   }
 
-  private afterAudit(at: Settlement, result: "complete" | "failed"): Decision | Promise<Decision> {
-    const { goal } = at;
+  private async afterAudit(at: Settlement, result: "complete" | "failed" | "cancelled"): Promise<Decision> {
+    const { goal, ctx } = at;
     const afterCheck = hardLimit(goal);
     if (afterCheck) return this.limit(at, afterCheck);
     if (result === "complete") {
       this.state.transition("complete");
       return this.finish(at, "complete");
     }
-    if (this.hasDeferredWave(goal) && waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
-    if (goal.noProgressStreak >= goal.maxNoProgress) {
-      return this.block(at, goal.lastVerifySummary ?? "Repeated or empty responses without progress.");
+    if (result === "failed") {
+      if (this.hasDeferredWave(goal) && waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
+      if (goal.noProgressStreak >= goal.maxNoProgress) {
+        return this.block(at, goal.lastVerifySummary ?? "Repeated or empty responses without progress.");
+      }
+      if (this.idleProseStreak >= goal.maxNoProgress) {
+        return this.block(at, "Repeated text-only replies without tool activity or workspace changes.");
+      }
     }
-    if (this.idleProseStreak >= goal.maxNoProgress) {
-      return this.block(at, "Repeated text-only replies without tool activity or workspace changes.");
+    // A due wave can still stop at the cap or exhaust the wall budget during handoff.
+    // Successful rotations escalate only after the handoff, in rotate().
+    if (this.waveDue(goal, ctx)) {
+      if (at.allowCompact === false) {
+        if (waveBudgetExhausted(goal)) return this.limit(at, "max_waves");
+        this.state.forceWaveNextTurn = true;
+      } else {
+        const generation = this.state.goalGeneration;
+        const rotated = await this.rotate(at);
+        if (rotated || generation !== this.state.goalGeneration || ctx.hasPendingMessages()) return rotated;
+      }
     }
-    if (goal.lastVerifyStatus === "fail") this.escalateToPersistent(at.ctx, goal, "verification failed");
+    if (result === "failed" && goal.lastVerifyStatus === "fail") this.escalateToPersistent(at.ctx, goal, "verification failed");
     return this.continueGoal(at);
   }
 

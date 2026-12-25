@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +13,7 @@ import { restoreFromBranch, SessionState } from "../src/state/store.ts";
 
 function fixture(t: TestContext) {
   const original = process.env.TMPDIR;
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "mask-"));
+  const tmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "mask-")));
   const cwd = path.join(tmp, "project");
   const sessionId = "session-a";
   mkdirSync(cwd);
@@ -66,6 +66,25 @@ test("pruning removes only expired private sessions, never following links or to
   assert.equal(pruneOldMaskedLogs(location, { rootDir, now }), 0);
   assert.ok(existsSync(current) && existsSync(outside));
   assert.ok(existsSync(path.join(rootDir, "fresh", "old.log")));
+});
+
+test("pruning resolves an aliased temporary parent but still rejects workspace aliases and root links", t => {
+  const location = fixture(t);
+  const alias = path.join(location.tmp, "alias");
+  const parent = path.join(location.tmp, "actual");
+  mkdirSync(parent);
+  symlinkSync(parent, alias);
+  const rootDir = path.join(alias, "logs");
+  const old = path.join(parent, "logs", "expired");
+  mkdirSync(old, { recursive: true, mode: 0o700 });
+  utimesSync(old, 1, 1);
+  const rootLink = path.join(alias, "redirect");
+  symlinkSync(rootDir, rootLink);
+  assert.equal(pruneOldMaskedLogs(location, { rootDir: rootLink }), 0);
+  assert.equal(pruneOldMaskedLogs({ ...location, cwd: parent }, { rootDir }), 0);
+  assert.ok(existsSync(old));
+  assert.equal(pruneOldMaskedLogs(location, { rootDir }), 1);
+  assert.ok(!existsSync(old));
 });
 
 test("pruning fails closed on missing, redirected, writable, foreign or in-workspace roots", t => {

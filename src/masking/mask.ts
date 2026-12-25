@@ -13,8 +13,11 @@ function safeSessionId(id: string): string {
   return /^[a-z0-9_-]{1,128}$/i.test(id) ? id : createHash("sha256").update(id).digest("hex");
 }
 
-function logRoot(): string {
-  return path.join(realpathSync(os.tmpdir()), "pi-persistent-logs");
+function logRoot(rootDir?: string): string {
+  if (rootDir === undefined) return path.join(realpathSync(os.tmpdir()), "pi-persistent-logs");
+  // Canonicalize the parent (e.g. /var on macOS), never a link at the log root itself.
+  const requested = path.resolve(rootDir);
+  return path.join(realpathSync(path.dirname(requested)), path.basename(requested));
 }
 
 function insideWorkspace(cwd: string, dir: string): boolean {
@@ -39,9 +42,9 @@ export function pruneOldMaskedLogs(
   location: LogLocation, options: { maxAgeMs?: number; now?: number; rootDir?: string } = {},
 ): number {
   try {
-    const root = options.rootDir === undefined ? logRoot() : path.resolve(options.rootDir);
+    const root = logRoot(options.rootDir);
     const cwd = realpathSync(location.cwd);
-    if (!privateDirectory(lstatSync(root)) || realpathSync(root) !== root || insideWorkspace(cwd, root)) return 0;
+    if (!privateDirectory(lstatSync(root)) || insideWorkspace(cwd, root)) return 0;
     const currentSafeId = safeSessionId(location.sessionId);
     const cutoff = (options.now ?? Date.now()) - (options.maxAgeMs ?? 7 * 86_400_000);
     let removed = 0;

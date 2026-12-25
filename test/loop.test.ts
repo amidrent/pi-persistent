@@ -323,6 +323,36 @@ test("busy contexts prefer their own waitForIdle method to a cached command or s
   assert.equal(calls, 2);
 });
 
+test("quota retry uses the live context method and older contexts still acquire command idle once", async t => {
+  const h = new Host(t);
+  await h.command("task");
+  const live = t.mock.fn(async () => {});
+  Object.assign(h.ctx, { waitForIdle: live });
+  await h.turn(assistant("", "rate_limit"), { status: 429 });
+  await h.settle();
+  assert.equal(live.mock.callCount(), 1);
+
+  const legacy = new Host(t);
+  const eventCtx = { ...legacy.ctx };
+  Reflect.deleteProperty(eventCtx, "waitForIdle");
+  const wait = t.mock.fn(async () => {});
+  Object.assign(legacy.ctx, { waitForIdle: wait });
+  const dispatch = t.mock.fn((message: string) => {
+    assert.equal(message, "/goal:2 status");
+    void legacy.command("status");
+  });
+  Object.assign(legacy.loop.pi, {
+    getCommands: () => [{ source: "extension", name: "goal:2",
+      description: "Start, inspect, pause, resume, rotate or clear a verifiable goal" }],
+    sendUserMessage: dispatch,
+  });
+  await legacy.loop.waitForQuotaIdle!(eventCtx);
+  await legacy.loop.waitForQuotaIdle!(eventCtx);
+  assert.equal(dispatch.mock.callCount(), 1);
+  assert.equal(wait.mock.callCount(), 2);
+  assert.deepEqual(legacy.notices, []);
+});
+
 test("idle parity, command dispatch, dynamic tool exposure and inherited status bar", async t => {
   const h = new Host(t);
   assert.equal(h.request(), undefined);
@@ -3422,6 +3452,48 @@ test("only a continuing failed audit escalates, never an unproven pass or termin
     assert.equal(decision?.continue, fail || flags === "--verify true", flags);
     assert.equal(h.notices.filter(n => n.startsWith("Escalated")).length, fail ? 1 : 0, flags);
   }
+});
+
+test("failed audit at a terminal wave never enables persistent reasoning, including passive settlement", async t => {
+  for (const passive of [false, true]) {
+    const h = new Host(t, "tui");
+    await h.command("--escalate-persistent --verify false --waves 1 --wave-turns 1 task");
+    await h.turn();
+    if (passive) {
+      await yieldToExternal(h, foreignSteer);
+      h.fire("agent_settled", { aborted: false });
+      await until(() => h.goal.status !== "active", "final wave limit");
+    } else {
+      const decision = await h.settle();
+      assert.equal(decision?.continue, false);
+      assert.equal(snapshot(decision).persistent.enabled, false);
+    }
+    assert.equal(h.goal.lastVerifyStatus, "fail");
+    assert.equal(h.goal.budgetExceededReason, "max_waves");
+    assert.equal(h.state.persistent.origin, null);
+    assert.equal(h.goal.persistentLinked, false);
+    assert.ok(!h.notices.some(n => n.startsWith("Escalated")));
+    assert.deepEqual(h.footerCalls, []);
+    assert.equal(h.request(), undefined);
+  }
+});
+
+test("failed audit waits for wave handoff to clear the wall budget before escalating", async t => {
+  const h = new Host(t);
+  await h.command("--escalate-persistent --verify false --wall 1h --wave-turns 1 task");
+  await h.turn();
+  const operate = h.loop.operation.bind(h.loop);
+  let operations = 0;
+  h.loop.operation = async (run, signal) => {
+    const value = await operate(run, signal);
+    if (++operations === 2) h.goal.wallStartedAt -= 3_600_000;
+    return value;
+  };
+  const saved = snapshot(await h.settle());
+  assert.equal(operations, 2);
+  assert.equal(saved.goal?.budgetExceededReason, "wall");
+  assert.equal(saved.persistent.enabled, false);
+  assert.ok(!h.notices.some(n => n.startsWith("Escalated")));
 });
 
 test("adaptive reasoning respects eligibility, manual and CLI ownership, paused goals and explicit opt-out", async t => {
