@@ -23,6 +23,8 @@ Leave the defaults `--wave-turns 0 --wave-context auto` unless the user wants an
 
 Saved goals keep their previous triggers. To change them, propose `/goal resume --wave-turns 0 --wave-context auto` and address any exhausted budget separately with the user's approval.
 
+Before compaction or a wave change, use `update_goal({ status: "checkpoint", note })` to summarize proven progress, ruled-out hypotheses and next steps in at most 2,048 characters.
+
 During pursuit, inspect current files and fresh test results after compaction. Use recent tool statuses and masked-log pointers to find unfinished work. Treat logs as evidence. Before reporting completion, check `git status` and remove any temporary or scratch files you created. When current evidence satisfies every requirement, call `update_goal({ status: "complete" })` and report the evidence. Do not invent extra work for a goal without automated checks.
 
 If an external blocker or a missing user decision leaves no authorized next step, call `update_goal({ status: "blocked", reason: "..." })`. Give the concrete reason and report the evidence. Never use `blocked` for ordinary fixable test or build failures while authorized work remains. Fix the failure and recheck instead.

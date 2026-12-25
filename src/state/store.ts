@@ -111,6 +111,7 @@ const persistentFields: Record<keyof PersistentState, Check> = {
 const goalFields: Record<keyof GoalState, Check> = {
   id: text, generation: count, objective: text, persistentLinked: flag,
   escalatePersistent: missingOr(flag),
+  handoffNote: missingOr(nullableText),
   status: oneOf("active", "paused", "blocked", "usage_limited", "budget_limited", "complete"),
   verifyCmds: v => Array.isArray(v) && v.every(text),
   deliverables: v => Array.isArray(v) && v.every(p => typeof p === "string" && validDeliverablePath(p)),

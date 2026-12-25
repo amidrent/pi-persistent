@@ -57,6 +57,7 @@ export interface GoalState extends GoalConfig {
   objective: string;
   status: GoalStatus;
   persistentLinked: boolean;
+  handoffNote?: string | null;
   createdAt: number;
   updatedAt: number;
   completedAt: number | null;

@@ -50,6 +50,19 @@ function rejection(result: VerificationResult) {
   return reply(`Completion rejected. ${detail}`, true);
 }
 
+function requestCheckpoint(loop: LoopHost, ctx: ExtensionContext, note: unknown, signal?: AbortSignal) {
+  const goal = loop.state.goal;
+  if (goal?.status !== "active") return reply("No active goal.", true);
+  if (signal?.aborted) return reply("Checkpoint cancelled.", true);
+  if (hardLimit(goal)) return reply("Goal budget reached. No checkpoint recorded.", true);
+  const trimmed = typeof note === "string" ? note.trim() : "";
+  if (!trimmed || trimmed.includes("\0")) return reply("A nonempty note is required when status is checkpoint.", true);
+  goal.handoffNote = trimmed.slice(0, 2048);
+  goal.updatedAt = Date.now();
+  loop.persist(ctx);
+  return reply("Checkpoint saved for compaction and wave handoffs.");
+}
+
 function requestBlock(loop: LoopHost, ctx: ExtensionContext, value: unknown, signal?: AbortSignal) {
   const goal = loop.state.goal;
   if (goal?.status !== "active") return reply("No active goal.", true);
@@ -137,9 +150,13 @@ export function registerTools(loop: LoopHost): void {
   loop.pi.registerTool({
     name: "update_goal", label: "Update goal", defaultActive: false,
     description: "Request completion after checking every requirement against current evidence. Use blocked only for an external blocker " +
-      "or missing user decision, never for fixable test or build failures while authorized steps remain.",
+      "or missing user decision, never for fixable test or build failures while authorized steps remain. " +
+      "Use checkpoint to save progress for compaction or the next wave.",
     parameters: Type.Object({
-      status: StringEnum(["complete", "blocked"] as const),
+      status: StringEnum(["complete", "blocked", "checkpoint"] as const),
+      note: Type.Optional(Type.String({
+        description: "Required when status is checkpoint: concise summary of proven progress, ruled-out hypotheses, and next steps for compaction or wave handoffs.",
+      })),
       reason: Type.Optional(Type.String({
         description: "Required when status is blocked: concrete external blocker or missing user decision preventing authorized progress.",
       })),
@@ -147,8 +164,9 @@ export function registerTools(loop: LoopHost): void {
     executionMode: "sequential",
     async execute(...args) {
       const [, params, signal, , ctx] = args;
+      if (params.status === "checkpoint") return requestCheckpoint(loop, ctx, params.note, signal);
       if (params.status === "blocked") return requestBlock(loop, ctx, params.reason, signal);
-      if (params.status !== "complete") return reply("Expected status complete or blocked.", true);
+      if (params.status !== "complete") return reply("Expected status complete, blocked or checkpoint.", true);
       loop.clearPendingBlock();
       return requestCompletion(loop, ctx, signal);
     },

@@ -37,6 +37,24 @@ test("goal status reports idle, capped, unlimited and manual waves with clean te
   assert.match(describeGoal(state.data), /Wave manual · 2 turns here.*\nStatus bar off$/);
 });
 
+test("goal status sanitizes checkpoint text, omits blank notes and caps previews at 160 characters", t => {
+  t.mock.method(Date, "now", () => now);
+  const state = new SessionState();
+  const goal = state.create({ objective, config: {} });
+  const original = describeGoal(state.data);
+  for (const note of [null, "", "\x1b[31m\t\n\x1b[0m"]) {
+    goal.handoffNote = note;
+    assert.equal(describeGoal(state.data), original);
+  }
+  goal.handoffNote = "\x1b[31mVerified\x1b[0m\nnext";
+  assert.match(describeGoal(state.data), /\nCheckpoint · Verified next\n/);
+  for (const size of [160, 161, 2048]) {
+    goal.handoffNote = "a".repeat(size);
+    const expected = size === 160 ? goal.handoffNote : "a".repeat(159) + "…";
+    assert.ok(describeGoal(state.data).includes(`\nCheckpoint · ${expected}\n`));
+  }
+});
+
 test("threshold HUD preserves legacy goal lines, honest provenance and compaction states", () => {
   const state = new SessionState();
   const model = { api: "openai-responses", provider: "openai", id: "astra", contextWindow: 1e6 } as const;

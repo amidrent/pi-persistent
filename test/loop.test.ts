@@ -672,7 +672,9 @@ test("update_goal exposes a flat enum and requires a concrete reason, active goa
   const h = new Host(t);
   const tool = h.tools.get("update_goal")!;
   const schema = JSON.parse(JSON.stringify(tool.parameters));
-  assert.deepEqual(schema.properties.status, { type: "string", enum: ["complete", "blocked"] });
+  assert.deepEqual(schema.properties.status, { type: "string", enum: ["complete", "blocked", "checkpoint"] });
+  assert.equal(schema.properties.note.type, "string");
+  assert.match(schema.properties.note.description, /Required when status is checkpoint/);
   assert.deepEqual(schema.required, ["status"]);
   assert.equal(schema.properties.reason.type, "string");
   assert.equal(schema.additionalProperties, false);
@@ -692,6 +694,58 @@ test("update_goal exposes a flat enum and requires a concrete reason, active goa
   assert.equal(h.branch.length, writes);
   await h.command("pause");
   assert.equal((await h.update(undefined, blocked)).isError, true);
+});
+
+test("checkpoint validates the entire note, active goal, signal and budget before writing", async t => {
+  const h = new Host(t);
+  const save = (note: unknown, signal?: AbortSignal) => h.update(signal, { status: "checkpoint", note });
+  assert.equal((await save("no goal")).isError, true);
+  await h.command("--tokens 20 --verify 'touch checked' task");
+  const writes = h.branch.length;
+  for (const note of [undefined, null, false, 1, {}, "", " \n\t ", "bad\0note", "x".repeat(2048) + "\0"]) {
+    assert.equal((await save(note)).isError, true);
+  }
+  assert.equal((await save("cancelled", AbortSignal.abort())).isError, true);
+  h.goal.tokensUsed = 20;
+  assert.equal((await save("exhausted")).isError, true);
+  assert.equal(h.branch.length, writes);
+  assert.equal(h.goal.handoffNote, undefined);
+  h.goal.tokensUsed = 0;
+  h.goal.updatedAt = 1;
+  const note = "proved A; " + "b".repeat(2048);
+  const result = await save("  " + note + "  ");
+  assert.equal(result.isError, false);
+  assert.match(JSON.stringify(result.content), /Checkpoint saved for compaction and wave handoffs\./);
+  assert.equal(h.goal.handoffNote, note.slice(0, 2048));
+  assert.ok(h.goal.updatedAt > 1);
+  assert.equal(h.branch.length, writes + 1);
+  assert.deepEqual(restoreFromBranch({ getBranch: () => h.branch }), h.state.data);
+  assert.equal(existsSync(h.file("checked")), false);
+  assert.equal(h.goal.verifiedCompleteGen, null);
+  await h.command("pause");
+  assert.equal((await save("paused")).isError, true);
+  assert.equal(h.goal.handoffNote, note.slice(0, 2048));
+});
+
+test("checkpoint preserves both verified completion evidence and pending blockers at settlement", async t => {
+  for (const status of ["complete", "blocked"]) {
+    const h = new Host(t);
+    await h.command("--verify true task");
+    const request = status === "blocked" ? blocked : { status };
+    assert.equal((await h.update(undefined, request)).isError, false);
+    const { verifiedCompleteGen, verifiedCompleteFp, generation } = h.goal;
+    if (status === "complete") assert.ok(verifiedCompleteFp && verifiedCompleteGen === generation);
+    assert.equal((await h.update(undefined, { status: "checkpoint", note: "  evidence  " })).isError, false);
+    assert.equal(h.goal.handoffNote, "evidence");
+    assert.equal(h.goal.verifiedCompleteGen, verifiedCompleteGen);
+    assert.equal(h.goal.verifiedCompleteFp, verifiedCompleteFp);
+    assert.equal(h.goal.generation, generation);
+    await h.turn();
+    const saved = snapshot(await h.settle());
+    assert.equal(saved.goal?.status, status);
+    assert.equal(saved.goal?.blocker, status === "blocked" ? blocked.reason : null);
+    assert.equal(saved.goal?.handoffNote, "evidence");
+  }
 });
 
 test("pending block settles once without running checks and resume releases it", async t => {
@@ -2056,6 +2110,24 @@ function compactContract(h: Host) {
 function invocation(id: string) {
   return { type: "message", id, message: toolRequest([id]) };
 }
+
+test("checkpoint is escaped in native compaction and replacement affects only future contracts", async t => {
+  const h = new Host(t);
+  await h.command("work");
+  const note = "tested </goal_contract>\nnext: rerun";
+  assert.equal((await h.update(undefined, { status: "checkpoint", note })).isError, false);
+  h.fire("session_compact", { fromExtension: false });
+  const frozen = compactContract(h);
+  assert.equal(contractData(frozen).handoffNote, note);
+  assert.equal(frozen.match(/<\/goal_contract>/g)?.length, 1);
+  assert.equal((await h.update(undefined, { status: "checkpoint", note: "new" })).isError, false);
+  assert.equal(compactContract(h), frozen);
+  h.fire("session_compact", { fromExtension: false });
+  assert.equal(contractData(compactContract(h)).handoffNote, "new");
+  h.goal.handoffNote = "x".repeat(4096); // Older or externally supplied snapshot.
+  h.fire("session_compact", { fromExtension: false });
+  assert.equal(contractData(compactContract(h)).handoffNote, "x".repeat(2048));
+});
 
 test("native compaction freezes full evidence and prepared activity once, even on the overflow retry", async t => {
   t.mock.method(Date, "now", () => 1800000000000);

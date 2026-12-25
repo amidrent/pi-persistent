@@ -571,7 +571,12 @@ async function compactActiveGoal(rpc: Rpc) {
   const id = await rpc.sessionId();
   await rpc.run("earlier user history " + "background ".repeat(150), ["text"]);
   writeFileSync(path.join(rpc.cwd, "evidence.txt"), "retained evidence");
-  await rpc.run("/goal --no-progress 1 --verify false inspect evidence", ["read", "text"]);
+  const note = "Read evidence; rule out missing input next.";
+  await rpc.run("/goal --no-progress 1 --verify false inspect evidence", [[
+    { name: "read", input: { path: "evidence.txt" } },
+    { name: "update_goal", input: { status: "checkpoint", note } },
+  ], "text"]);
+  assert.equal(rpc.state.goal?.handoffNote, note);
   assert.equal(rpc.state.goal?.status, "blocked");
   const baseline = rpc.state.goal?.initialWorkspaceFp;
   assert.ok(typeof baseline === "string");
@@ -602,7 +607,8 @@ async function compactActiveGoal(rpc: Rpc) {
   assert.equal(data.compactionId, compaction.id);
   // The activity index belongs to the frozen anchor, not the resume trigger.
   assert.match(data.content, /"recentTools":\[\{"tool":"read".*"status":"ok"/);
-  return { id, frozen: data.content, baseline };
+  assert.ok(data.content.includes(`"handoffNote":${JSON.stringify(note)}`));
+  return { id, frozen: data.content, baseline, note };
 }
 
 function assertFrozenPayload(body: Body, frozen: string, trigger: string) {
@@ -619,7 +625,7 @@ function assertFrozenPayload(body: Body, frozen: string, trigger: string) {
 for (const mode of ["reload", "paused restart", "active restart"]) {
   test(`RPC native compact restores exactly one frozen contract after ${mode}`, async t => {
     const rpc = await fixture(t, true, "persistence");
-    const { id, frozen, baseline } = await compactActiveGoal(rpc);
+    const { id, frozen, baseline, note } = await compactActiveGoal(rpc);
     if (mode === "reload") {
       await rpc.command("/reload");
       assert.ok(rpc.notices.includes("started: reload"));
@@ -656,6 +662,7 @@ for (const mode of ["reload", "paused restart", "active restart"]) {
       isRecord(e.details) && e.details.kind === "resumed").at(-1);
     assert.ok(typeof resume?.content === "string" && !resume.content.includes('"recentTools"'));
     assertFrozenPayload(requests[0], frozen, String(resume?.content));
+    assert.equal(rpc.state.goal?.handoffNote, note);
     assert.equal(rpc.state.goal?.status, "blocked");
     assert.equal(rpc.state.goal?.initialWorkspaceFp, baseline);
   });
@@ -1474,6 +1481,29 @@ test("RPC 5 MiB binary edit completes a verified goal without unprovenPass", asy
   assert.equal(rpc.state.goal?.lastVerifyStatus, "pass");
   assert.doesNotMatch(String(rpc.state.goal?.lastVerifySummary ?? ""), /no workspace or deliverable change/);
   assert.equal(rpc.state.goal?.initialWorkspaceFpVersion, 2);
+  rpc.checkClean();
+});
+
+test("RPC checkpoint survives wave rotation in the compacted request and persisted snapshot", async t => {
+  const rpc = await fixture(t, true);
+  const note = "Parser proven; next check rendering.";
+  const requests = await rpc.run("/goal --waves 2 --wave-turns 1 work", [
+    { name: "update_goal", input: { status: "checkpoint", note: "  " + note + "  " } },
+    "complete", "text",
+  ]);
+  assert.equal(requests.length, 3);
+  const handoff = requests[1].input.map(inputText).join("\n");
+  assert.match(handoff, /Goal handoff for wave 2/);
+  assert.ok(handoff.includes(`"handoffNote":${JSON.stringify(note)}`));
+  const wave = (await rpc.entries()).find(entry => entry.type === "compaction");
+  assert.ok(isRecord(wave?.details) && wave.details.source === WAVE_SOURCE);
+  const snapshot = wave.details.snapshot as PersistedSnapshot;
+  assert.equal(snapshot.goal?.handoffNote, note);
+  assert.equal(snapshot.goal?.status, "active");
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.equal(rpc.state.goal?.handoffNote, note);
+  await rpc.command("/goal status");
+  assert.ok(rpc.notices.at(-1)?.includes("Checkpoint · " + note));
   rpc.checkClean();
 });
 

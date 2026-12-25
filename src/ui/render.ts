@@ -100,10 +100,12 @@ export function describeGoal(data: PersistedSnapshot, thresholds?: EffectiveThre
   const bar = `Status bar ${data.statusBarEnabled ? "on" : "off"}`;
   const hud = thresholds && formatThresholdHud(thresholds, g);
   if (!g) return ["No goal is set. Use /goal [options] <objective>.", hud, bar].filter(Boolean).join("\n");
+  const note = g.handoffNote && readable(g.handoffNote);
   const waves = g.wavesDisabled ? "manual" : `${g.currentWave}/${g.maxWaves || "∞"}`;
   return [
     `Goal ${g.status} · ${readable(g.objective)}`,
     `Wave ${waves} · ${turns(g.turnsInWave)} here · ${g.totalTurns} total · ${usage(g)}`,
+    note && `Checkpoint · ${note.length > 160 ? note.slice(0, 159) + "…" : note}`,
     g.lastVerifySummary && `Last check · ${readable(g.lastVerifySummary)}`,
     g.blocker && g.blocker !== g.lastVerifySummary && readable(g.blocker),
     g.budgetExceededReason && `Limit reached · ${g.budgetExceededReason}`,

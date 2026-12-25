@@ -176,6 +176,23 @@ test("goal ownership transfers to manual and survives clear, replacement or comp
   assert.equal(state.persistent.enabled, false);
 });
 
+test("checkpoint snapshot recovery accepts legacy missing notes and nullable text but rejects other values", () => {
+  const state = new SessionState();
+  const goal = state.create(request("work"));
+  const legacy = state.draft();
+  assert.equal(Object.hasOwn(goal, "handoffNote"), false);
+  assert.deepEqual(restoreFromBranch({ getBranch: () => [legacy] }), state.data);
+  for (const note of [null, "proved A; test B next"]) {
+    goal.handoffNote = note;
+    const saved = state.draft();
+    assert.deepEqual(restoreFromBranch({ getBranch: () => [saved] }), state.data);
+    for (const invalid of [42, false, {}, ["text"]]) {
+      const data = { ...state.data, goal: { ...goal, handoffNote: invalid } };
+      assert.deepEqual(restoreFromBranch({ getBranch: () => [legacy, { ...saved, data }] }), legacy.data);
+    }
+  }
+});
+
 test("anchor recovery requires exact own fields and the latest matching branch identity", () => {
   const data = { version: 1, goalId: "g", compactionId: "c", digest: "d", content: "я🛠".repeat(17000) };
   const custom = { type: "custom", customType: CONTRACT_ANCHOR_TYPE, data };
