@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.3 — 2026-12-25
+
+- Expand CI compatibility testing to Node 22 and 24 crossed with Pi 1.10.0 and npm `latest`, plus a weekly Tuesday check on `latest`, and align custom `models.json` test fixtures with Pi's `chat` model type.
+- Modularize `src/harness/loop.ts` by extracting pure cohesive helpers into `src/harness/payload.ts`, `src/harness/context-anchor.ts`, and `src/harness/errors.ts` with zero behavior change (`-305` LOC in `loop.ts`, `21/21` mutants killed) and added focused helper tests.
+- Add a deterministic 3-wave RPC horizon survival regression test covering contract, masked-log, tool-index, and deliverable handoff across consecutive waves, and document its scope in `docs/BENCHMARK.md`.
+
 ## 1.2.2 — 2026-12-20
 
 - Embed a recorded terminal demo and static flow diagram in `README.md` showing HTTP 413 wave recovery.
