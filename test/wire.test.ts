@@ -355,7 +355,7 @@ test("initial registration honors per-provider overrides, JSONC and partial mode
     }, { agentDir: dir });
     return limits;
   }
-  for (const extra of ["", '"type": "text",']) {
+  for (const extra of ["", '"type": "chat",']) {
     assert.deepEqual(registered(`{ "providers": {
       "openai": {"modelOverrides": {"${openai.id}": {"contextWindow": 1000000,}}}, // stock output
       "openai-codex": {"models": [{"id": "${codex.id}", ${extra} "contextWindow": 1000000,},]},

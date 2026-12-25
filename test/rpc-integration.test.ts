@@ -337,7 +337,7 @@ test("Pi >= 1.10.0 --list-models matches physical and virtual limits before sess
     [{}, "272K", "128K", "yes"],
     [{ modelOverrides: { [physical]: { contextWindow: 1000000 } } }, "1M", "128K", "yes"],
     [{ models: [custom] }, "1M", "16.4K", "no"],
-    [{ models: [{ ...custom, type: "text" }] }, "1M", "16.4K", "no"],
+    [{ models: [{ ...custom, type: "chat" }] }, "1M", "16.4K", "no"],
     [{ models: [{ ...custom, maxTokens: 99999 }, custom], modelOverrides: { [physical]: { maxTokens: 128000 } } },
       "1M", "128K", "no"],
   ] as const) {
@@ -453,7 +453,7 @@ function directOptions(root: string, baseUrl: string, extra?: Observer | "codemo
   const small = extra === "hud" ? [{ id: "routed-small", api: "openai-responses", contextWindow: 128000 }] : undefined;
   writeFileSync(path.join(profile, "models.json"), jsoncProviders(
     { ...base, models: small, modelOverrides: { [physical]: { contextWindow: 1000000 } } },
-    { ...base, models: [{ id: physical, type: "text", contextWindow: 1000000 }] },
+    { ...base, models: [{ id: physical, type: "chat", contextWindow: 1000000 }] },
   ));
   const settings: Json = { retry: { enabled: extra === "retry" } };
   if (extra === "persistence") settings.compaction = { keepRecentTokens: 100 };
