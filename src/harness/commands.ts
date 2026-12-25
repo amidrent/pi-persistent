@@ -274,7 +274,7 @@ export function registerCommands(loop: LoopHost): void {
   pi.registerCommand("goal", {
     description: goalDescription,
     getArgumentCompletions: completions(["status", "statusbar", "statusbar on", "statusbar off", "statusbar toggle",
-      "pause", "resume", "clear", "wave", "--persistent ", "--verify ", "--deliverable ", "--replace ",
+      "pause", "resume", "clear", "wave", "--persistent ", "--escalate-persistent ", "--verify ", "--deliverable ", "--replace ",
       "--wave-turns ", "--wave-context "]),
     handler: bindGoalCommand(loop),
   });

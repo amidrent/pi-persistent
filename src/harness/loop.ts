@@ -121,6 +121,18 @@ export class GoalLoop implements LoopHost {
     return true;
   }
 
+  escalateToPersistent(ctx: Ctx, goal: GoalState, reason: string): boolean {
+    if (goal.status !== "active" || goal.escalatePersistent !== true || this.state.persistent.enabled) return false;
+    const route = resolveRoute({ model: ctx.model, modelRegistry: ctx.modelRegistry, thinkingLevel: "off" }, this.wire.allOpenAI);
+    if (route === undefined) return false;
+    this.state.setPersistent("goal");
+    this.isolatedWireGoalId = null;
+    this.warnOverrideMismatch(ctx);
+    this.refreshStatusBar(ctx);
+    ctx.ui.notify(`Escalated goal to persistent reasoning (${reason}).`, "info");
+    return true;
+  }
+
   recordPendingBlock(goal: GoalState, reason: string): void {
     this.syncGeneration();
     this.pendingBlock = { goalId: goal.id, generation: this.state.goalGeneration, reason };
@@ -816,6 +828,7 @@ export class GoalLoop implements LoopHost {
     const exhausted = hardLimit(goal);
     if (exhausted) return this.limit(at, exhausted);
     goal.currentWave++;
+    if (goal.currentWave >= 2) this.escalateToPersistent(ctx, goal, `wave ${goal.currentWave}`);
     goal.turnsInWave = goal.continuationsInWave = 0;
     goal.updatedAt = Date.now();
     this.state.forceWaveNextTurn = false;
@@ -1065,6 +1078,7 @@ export class GoalLoop implements LoopHost {
     if (this.idleProseStreak >= goal.maxNoProgress) {
       return this.block(at, "Repeated text-only replies without tool activity or workspace changes.");
     }
+    if (goal.lastVerifyStatus === "fail") this.escalateToPersistent(at.ctx, goal, "verification failed");
     return this.continueGoal(at);
   }
 

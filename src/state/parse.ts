@@ -97,13 +97,14 @@ function words(source: string): Word[] {
 }
 
 type Option = (request: GoalRequest, value: string) => void;
-const booleanFlags = new Set(["persistent", "no-persistent", "no-waves", "replace"]);
+const booleanFlags = new Set(["persistent", "no-persistent", "escalate-persistent", "no-waves", "replace"]);
 const resumeFlags = new Set(["wall", "tokens", "waves", "no-waves", "wave-turns", "max-turns", "wave-context"]);
 const repeated = new Set(["verify", "deliverable"]);
 
 const options = new Map<string, Option>([
   ["persistent", r => { r.persistent = true; }],
   ["no-persistent", r => { r.persistent = false; }],
+  ["escalate-persistent", r => { r.escalatePersistent = true; }],
   ["replace", r => { r.replace = true; }],
   ["verify", (r, v) => { (r.config.verifyCmds ??= []).push(v); }],
   ["verify-timeout", (r, v) => { r.config.verifyTimeoutSec = duration(v); }],
@@ -157,7 +158,7 @@ function flagHandler(name: string, resume: boolean, seen: Set<string>): Option {
   const canonical = name === "max-turns" ? "wave-turns" : name;
   const apply = options.get(canonical);
   if (!apply || (resume && !resumeFlags.has(name))) throw new Error(`Unexpected option --${name}.`);
-  const key = canonical.replace(/^no-(waves|persistent)$/, "$1");
+  const key = canonical === "escalate-persistent" ? "persistent" : canonical.replace(/^no-(waves|persistent)$/, "$1");
   if (seen.has(key) && !repeated.has(name)) throw new Error(`Duplicate or conflicting --${name}.`);
   seen.add(key);
   return apply;

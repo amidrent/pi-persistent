@@ -66,7 +66,7 @@ Run `pi --list-models astra` to compare the physical and virtual entries. Before
 | `--persistent-deadline 8h`, `--persistent-wire auto` | Set CLI defaults for a fresh session. Saved choices take precedence on restore. |
 | `--persistent-all-openai` | Opt other Responses models into wire handling. Check provider compatibility first. |
 
-`/goal --persistent` enables reasoning for the goal if it was off. Completing, clearing or replacing that goal releases the setting it owns. Pausing retains it. An explicit `/persist on` or selection of a persistent virtual model takes manual ownership. Later goal changes then leave reasoning on. `/persist off` always unlinks it.
+`/goal --persistent` enables reasoning for the goal if it was off. Completing, clearing or replacing that goal releases the setting it owns. Pausing retains it. An explicit `/persist on` or selection of a persistent virtual model takes manual ownership. Later goal changes then leave reasoning on. `/persist off` always unlinks it and cancels future automatic escalation for the current goal, even before the first failure.
 
 Persistent reasoning by itself does not create an autonomous goal. The renewable deadline is separate from the hard `--wall` limit.
 
@@ -134,6 +134,7 @@ See [docs/BENCHMARK.md](docs/BENCHMARK.md) for the full 10×4 per-task matrix, 4
 | Creation flags | Defaults and meaning |
 | --- | --- |
 | `--persistent`, `--no-persistent` | Request linked reasoning or leave manual settings alone. |
+| `--escalate-persistent` | Start at the current effort. On a compatible model, enable goal-owned reasoning after a failed completion check, a failed audit that continues, or entry into wave 2 or later. Use instead of either flag above. |
 | `--verify "command"`, `--deliverable path` | Repeat either. All commands must exit zero and all artifacts must exist and be nonempty. |
 | `--verify-timeout 120s` | One deadline for fingerprinting, commands, artifact checks and the final fingerprint, capped by the remaining `--wall` time. An exhausted budget wins over a pass. |
 | `--tokens N`, `--wall 2h` | Unlimited by default. Accounting includes tool turns and cache tokens. Pauses and quota waits are excluded from active wall time. |

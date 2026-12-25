@@ -79,6 +79,7 @@ async function requestCompletion(loop: LoopHost, ctx: ExtensionContext, native?:
     recordVerification(goal, result);
     if (!result.passed) {
       goal.falseDoneIntercepts++;
+      loop.escalateToPersistent(ctx, goal, "verification failed");
       loop.persist(ctx);
       return rejection(result);
     }

@@ -18,12 +18,14 @@ function initialSnapshot(): PersistedSnapshot {
 }
 
 function newGoal(request: GoalRequest, generation: number, now: number, baseline?: InitialBaseline): GoalState {
+  const { escalatePersistent, ...config } = request.config;
   return {
     verifyCmds: [], deliverables: [], verifyTimeoutSec: 120,
     tokenBudget: null, wallBudgetSec: null,
     wavesDisabled: false, maxTurnsPerWave: 0, waveContextPct: "auto", maxWaves: 10,
     maxNoProgress: 3, maskBytes: 6144, maxQuotaWaits: 3, quotaBackoffSec: 60,
-    ...structuredClone(request.config),
+    ...structuredClone(config),
+    ...(request.escalatePersistent === true || escalatePersistent === true ? { escalatePersistent: true } : {}),
     id: randomUUID(), generation, objective: request.objective, status: "active",
     persistentLinked: false, createdAt: now, updatedAt: now, completedAt: null,
     wallStartedAt: now, wallPausedAccumMs: 0, timeUsedSeconds: 0, tokensUsed: 0,
@@ -108,6 +110,7 @@ const persistentFields: Record<keyof PersistentState, Check> = {
 
 const goalFields: Record<keyof GoalState, Check> = {
   id: text, generation: count, objective: text, persistentLinked: flag,
+  escalatePersistent: missingOr(flag),
   status: oneOf("active", "paused", "blocked", "usage_limited", "budget_limited", "complete"),
   verifyCmds: v => Array.isArray(v) && v.every(text),
   deliverables: v => Array.isArray(v) && v.every(p => typeof p === "string" && validDeliverablePath(p)),
@@ -283,6 +286,7 @@ export class SessionState {
     p.activatedAt = p.enabled ? now : null;
     p.deadlineAt = p.enabled ? now + p.deadlineSec * 1000 : null;
     if (this.goal) this.goal.persistentLinked = origin === "goal";
+    if (origin === null && this.goal?.escalatePersistent) this.goal.escalatePersistent = false;
   }
 
   private unlink(): void {

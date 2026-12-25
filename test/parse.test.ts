@@ -122,6 +122,36 @@ test("persist toggles and accepts only well-formed wire and deadline controls", 
   }
 });
 
+test("adaptive reasoning is opt-in, mutually exclusive and compatible with version-1 snapshots", () => {
+  for (const flag of ["persistent", "no-persistent", "escalate-persistent"]) {
+    for (const flags of [`--escalate-persistent --${flag}`, `--${flag} --escalate-persistent`]) {
+      assert.equal(parseGoal(flags + " work").kind, "error", flags);
+    }
+  }
+  assert.equal(parseGoal("--escalate-persistent=true work").kind, "error");
+  assert.equal(parseGoal("resume --escalate-persistent").kind, "error");
+  const adaptive = request("--escalate-persistent work");
+  assert.deepEqual(adaptive, { objective: "work", config: {}, escalatePersistent: true });
+  const state = new SessionState();
+  for (const req of [request("plain"), { objective: "plain", config: { escalatePersistent: false } }]) {
+    const goal = state.create(req);
+    state.setPersistent(null);
+    assert.equal(Object.hasOwn(goal, "escalatePersistent"), false);
+    assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+  }
+  for (const req of [adaptive, { objective: "work", config: { escalatePersistent: true } }]) {
+    const goal = state.create(req);
+    assert.equal(goal.escalatePersistent, true);
+    assert.equal(state.persistent.enabled, false);
+    assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+    state.setPersistent(null);
+    assert.equal(goal.escalatePersistent, false);
+    assert.deepEqual(restoreFromBranch({ getBranch: () => [state.draft()] }), state.data);
+    const invalid = { ...state.data, goal: { ...goal, escalatePersistent: "false" } };
+    assert.equal(restoreFromBranch({ getBranch: () => [{ ...state.draft(), data: invalid }] }), undefined);
+  }
+});
+
 test("goal ownership transfers to manual and survives clear, replacement or completion", () => {
   const state = new SessionState();
   const goal = state.create(request("--persistent test"));

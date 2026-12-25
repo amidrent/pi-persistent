@@ -712,6 +712,38 @@ test("Pi RPC /persist on emits pi-persistent setStatus retaining Persistent", as
   rpc.checkClean();
 });
 
+test("Pi RPC escalates high to disabled mid-conversation on failure and preserves the EffortLedger baseline", async t => {
+  const rpc = await fixture(t);
+  const verify = "if test -f first; then touch checked; else touch first; exit 1; fi";
+  const requests = await rpc.run(`/goal --escalate-persistent --verify '${verify}' fix`, ["text", "text"]);
+  assert.equal(requests.length, 2);
+  const [first, second] = requests;
+  // Pi 1.10 OpenAI pins medium on the envelope and selects high positionally.
+  const baseline = first.reasoning?.effort;
+  assert.ok(baseline === "medium" || baseline === "high");
+  const history = first.input.filter(item => item.type === "configuration_update");
+  const high = { type: "configuration_update", reasoning: { effort: "high" } };
+  assert.deepEqual(history, baseline === "medium" ? [high] : []);
+  assert.doesNotMatch(JSON.stringify(first.input), /<persistent_mode>/);
+  assert.equal(second.reasoning?.effort, baseline);
+  assert.deepEqual(second.input.slice(0, first.input.length), first.input);
+  const boundary = second.input.length - 2;
+  assert.ok(boundary > first.input.length);
+  assert.match(JSON.stringify(second.input.slice(first.input.length, boundary)), /Command 1 failed/);
+  assert.deepEqual(second.input[boundary], { type: "configuration_update", reasoning: { effort: "disabled" } });
+  assert.match(String(second.input.at(-1)?.content), /<persistent_mode>/);
+  assert.equal(rpc.notices.filter(n => n.includes("Escalated goal to persistent reasoning (verification failed)")).length, 1);
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.equal(rpc.state.persistent.enabled, false);
+  await rpc.command("/persist status");
+  assert.ok(rpc.notices.at(-1)!.includes(`Ledger ${baseline} · ${history.length + 1} updates`));
+  const [ordinary] = await rpc.run("ordinary follow-up", ["text"]);
+  assert.equal(ordinary.reasoning?.effort, baseline);
+  assert.deepEqual(ordinary.input[boundary], second.input[boundary]);
+  assert.deepEqual(ordinary.input.at(-2), high);
+  rpc.checkClean();
+});
+
 test("Pi RPC sends a single experimental replacement on HTTP 400 and keeps continuations in one settlement", async t => {
   const rpc = await fixture(t);
   await rpc.command("/persist on");

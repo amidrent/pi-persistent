@@ -35,6 +35,7 @@ export interface Limits {
 }
 
 export interface GoalConfig extends VerificationConfig, Limits {
+  escalatePersistent?: boolean;
   maxTurnsPerWave: number;
   waveContextPct: WaveContext;
   maxNoProgress: number;
@@ -112,6 +113,7 @@ export interface PersistedSnapshot {
 export interface GoalRequest {
   objective: string;
   persistent?: boolean;
+  escalatePersistent?: boolean;
   replace?: boolean;
   config: Partial<GoalConfig>;
 }

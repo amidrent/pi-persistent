@@ -16,6 +16,7 @@ export interface LoopHost {
   readonly wire: Pick<WireAdapter, "allOpenAI" | "ledger">;
   pendingCreate?: PendingCreate;
   waitForQuotaIdle?: (ctx?: ExtensionContext) => Promise<void> | undefined;
+  escalateToPersistent(ctx: ExtensionContext, goal: GoalState, reason: string): boolean;
   warnOverrideMismatch(ctx: ExtensionContext, model?: Model<Api>): boolean;
   refreshStatusBar(ctx: ExtensionContext, model?: Model<Api>): void;
   recordPendingBlock(goal: GoalState, reason: string): void;

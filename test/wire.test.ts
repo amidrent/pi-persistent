@@ -125,6 +125,26 @@ test("Pi WS high → low → persistent → low preserves historical bootstrap a
   request("low", user("ordinary"), 4);
 });
 
+test("goal escalation pins the ordinary high baseline and replays the exact effort boundary", () => {
+  const { wire, state, request } = conversation();
+  state.create({ objective: "task", escalatePersistent: true, config: {} }, 0);
+  const first = request("high", user("start"), 0);
+  assert.equal(first.reasoning?.effort, "high");
+  assert.ok(!first.input.some(item => isRecord(item) && item.type === "configuration_update"));
+  state.setPersistent("goal", 1);
+  const second = request("high", user("verification failed"), 1);
+  assert.equal(second.reasoning?.effort, "high");
+  assert.deepEqual(second.input.at(-2), update("disabled"));
+  const boundary = second.input.length - 2;
+  assert.equal(wire.ledger.baseline, "high");
+  assert.deepEqual(wire.ledger.updates, [{ beforeRawIndex: boundary, effort: "disabled" }]);
+  state.transition("complete", 2);
+  const third = request("high", user("ordinary"), 2);
+  assert.deepEqual(third.input[boundary], update("disabled"));
+  assert.deepEqual(third.input.at(-2), update("high"));
+  assert.equal(wire.ledger.baseline, "high");
+});
+
 test("Pi WS first-turn activation, tool result, renewal, repeated turns and two post-compaction requests", () => {
   const { wire, state, request, compact } = conversation();
   state.setPersistent("manual", 0);

@@ -3313,6 +3313,82 @@ test("TUI Escape and Ctrl+C, real input, pause and shutdown interrupt natural-yi
   }
 });
 
+test("adaptive escalation links a failed completion before persisting without advancing the generation", async t => {
+  const h = new Host(t, "tui");
+  await h.command("--escalate-persistent --verify false work");
+  const generation = h.state.goalGeneration;
+  assert.equal(h.state.persistent.enabled, false);
+  assert.equal((await h.update()).isError, true);
+  const saved = restoreFromBranch({ getBranch: () => h.branch });
+  assert.equal(saved?.persistent.origin, "goal");
+  assert.equal(saved?.goal?.persistentLinked, true);
+  assert.equal(saved?.goal?.lastVerifyStatus, "fail");
+  assert.equal(saved?.goalGeneration, generation);
+  assert.deepEqual(h.footerCalls, ["mount"]);
+  await h.turn();
+  assert.equal((await h.settle())?.continue, true);
+  assert.deepEqual(h.notices.filter(n => n.startsWith("Escalated")), [
+    "Escalated goal to persistent reasoning (verification failed).",
+  ]);
+  await h.command("off", "persist");
+  assert.equal(h.goal.escalatePersistent, false);
+  assert.equal((await h.update()).isError, true);
+  assert.equal(h.state.persistent.enabled, false);
+  assert.deepEqual(h.footerCalls, ["mount", "unmount"]);
+});
+
+test("only a continuing failed audit escalates, never an unproven pass or terminal decision", async t => {
+  for (const flags of ["--verify false", "--verify true", "--verify false --no-progress 1", "--verify 'touch done'"]) {
+    const h = new Host(t);
+    await h.command(`--escalate-persistent ${flags} task`);
+    await h.turn();
+    const decision = await h.settle();
+    const saved = snapshot(decision);
+    const fail = flags === "--verify false";
+    assert.equal(saved.persistent.enabled, fail, flags);
+    assert.equal(saved.goal?.persistentLinked, fail, flags);
+    assert.equal(decision?.continue, fail || flags === "--verify true", flags);
+    assert.equal(h.notices.filter(n => n.startsWith("Escalated")).length, fail ? 1 : 0, flags);
+  }
+});
+
+test("adaptive reasoning respects eligibility, manual and CLI ownership, paused goals and explicit opt-out", async t => {
+  for (const mode of ["ineligible", "manual", "cli", "paused", "off", "ordinary"] as const) {
+    const h = new Host(t);
+    if (mode === "ineligible") h.ctx.model = { ...model, id: "different" };
+    if (mode === "manual" || mode === "cli") h.state.setPersistent(mode);
+    await h.command(mode === "ordinary" ? "task" : "--escalate-persistent task");
+    if (mode === "paused") await h.command("pause");
+    if (mode === "off") await h.command("off", "persist");
+    const before = h.state.snapshot();
+    assert.equal(h.loop.escalateToPersistent(h.ctx, h.goal, "test"), false, mode);
+    assert.deepEqual(h.state.data, before);
+    assert.ok(!h.notices.some(n => n.startsWith("Escalated")));
+  }
+});
+
+test("adaptive wave escalation is saved inside the first eligible compaction snapshot", async t => {
+  for (const eligibleWave of [2, 3]) {
+    const h = new Host(t);
+    await h.command("--escalate-persistent --wave-turns 1 task");
+    if (eligibleWave === 3) {
+      h.ctx.model = { ...model, id: "other" };
+      await h.turn(toolRequest(), { tools: 1 });
+      assert.equal(h.goal.currentWave, 2);
+      assert.equal(h.state.persistent.enabled, false);
+      h.ctx.model = model;
+    }
+    const rotation = await h.turn(toolRequest(), { tools: 1 });
+    const draft = rotation?.entries?.find(e => e.type === "compaction");
+    const saved = restoreFromBranch({ getBranch: () => [draft] });
+    assert.equal(saved?.goal?.currentWave, eligibleWave);
+    assert.equal(saved?.goal?.persistentLinked, true);
+    assert.equal(saved?.persistent.origin, "goal");
+    assert.deepEqual(saved, snapshot(rotation));
+    assert.equal(h.notices.at(-1), `Escalated goal to persistent reasoning (wave ${eligibleWave}).`);
+  }
+});
+
 test("update_goal rejects false completion and the mechanical breaker accounts once per eligible turn", async t => {
   const h = new Host(t);
   await h.command("--persistent --verify false --verify true work");
