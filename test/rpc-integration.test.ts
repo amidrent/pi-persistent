@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-works/pi-ai";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { CONTRACT_ANCHOR_TYPE, EVENT_TYPE, isRecord, STATE_TYPE, type PersistedSnapshot } from "../src/types.ts";
+import { CONTRACT_ANCHOR_TYPE, EVENT_TYPE, isRecord, STATE_TYPE, WAVE_SOURCE, type PersistedSnapshot } from "../src/types.ts";
 import { isValidContractAnchor } from "../src/state/store.ts";
 
 const cli = fileURLToPath(new URL("./bundle/cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
@@ -1442,6 +1442,110 @@ test("RPC 5 MiB binary edit completes a verified goal without unprovenPass", asy
   assert.equal(rpc.state.goal?.lastVerifyStatus, "pass");
   assert.doesNotMatch(String(rpc.state.goal?.lastVerifySummary ?? ""), /no workspace or deliverable change/);
   assert.equal(rpc.state.goal?.initialWorkspaceFpVersion, 2);
+  rpc.checkClean();
+});
+
+test("RPC 3-wave horizon survival carries goal contract, masked logs, and verification evidence to Wave 3 completion", async t => {
+  const rpc = await fixture(t, true);
+  execFileSync("git", ["init", "--quiet"], { cwd: rpc.cwd });
+  writeFileSync(path.join(rpc.cwd, "README.md"), "baseline\n");
+  execFileSync("git", ["add", "README.md"], { cwd: rpc.cwd });
+  execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "base"],
+    { cwd: rpc.cwd });
+  const verify = 'test -f artifact.txt || { echo "wave-check: missing artifact.txt"; exit 2; }; ' +
+    'grep -qx "verified-v3" artifact.txt || { echo "wave-check: unexpected $(cat artifact.txt)"; exit 1; }';
+  const wave2Expected = `wave2-head ${"0".repeat(9000)} wave2-tail`;
+  const requests = await rpc.run(
+    `/goal --waves 3 --wave-turns 2 --mask-bytes 512 --deliverable artifact.txt --verify '${verify}' ship 3-wave horizon`,
+    [
+      // Wave 1: premature completion rejected + failing verification triggers rotation to Wave 2.
+      "complete",
+      "text",
+      // Wave 2: partial progress + oversized tool output gets masked, verify still fails -> rotates to Wave 3.
+      bash("printf 'draft-v2\\n' > artifact.txt; printf 'wave2-head %09000d wave2-tail' 0"),
+      "text",
+      // Wave 3: final deliverable written, verified completion accepted, closing reply settles cleanly.
+      bash("printf 'verified-v3\\n' > artifact.txt"),
+      "complete",
+      "text",
+    ],
+  );
+  assert.equal(requests.length, 7);
+  assert.equal(rpc.settlements.length, 1);
+  assert.equal(rpc.settlements[0].aborted, false);
+
+  // Wave 1: initial contract and rejected false completion.
+  const wave1Start = requests[0].input.map(inputText).join("\n");
+  assert.match(wave1Start, /<goal_contract>/);
+  assert.match(wave1Start, /"objective":"ship 3-wave horizon"/);
+  assert.match(wave1Start, /"deliverables":\["artifact\.txt"\]/);
+  assert.match(wave1Start, /"wave":1,"maxWaves":3/);
+  assert.match(lastOutput(requests[1]), /Completion rejected/);
+
+  // Wave 2: fresh compacted wave carries Wave 1 contract + verification evidence + rejected completion count.
+  const wave2Start = requests[2].input.map(inputText).join("\n");
+  assert.match(wave2Start, /Goal handoff for wave 2/);
+  assert.match(wave2Start, /<goal_contract>/);
+  assert.match(wave2Start, /"wave":2,"maxWaves":3/);
+  assert.match(wave2Start, /"deliverables":\["artifact\.txt"\]/);
+  assert.match(wave2Start, /"recentTools":\[.*"tool":"update_goal".*"status":"error"/);
+  assert.match(wave2Start, /"lastVerifyStatus":"fail"/);
+  assert.match(wave2Start, /"rejectedCompletions":1/);
+  assert.match(wave2Start, /"lastError":"wave-check: missing artifact\.txt/);
+  assert.match(wave2Start, /Missing \(deliverable artifact\.txt\)/);
+  assert.match(wave2Start, /Start wave 2 from the handoff/);
+  assert.doesNotMatch(wave2Start, /Completion rejected/);
+
+  // Wave 2: large bash output is masked and persisted to disk.
+  const maskedOutput = lastOutput(requests[3]);
+  assert.ok(Buffer.byteLength(maskedOutput) <= 512);
+  const logMatch = /Full log at (.+) …/.exec(maskedOutput);
+  assert.ok(logMatch);
+  const logPath = logMatch[1];
+  assert.equal(path.dirname(path.dirname(logPath)), path.join(path.dirname(rpc.cwd), "pi-persistent-logs"));
+  assert.equal(readFileSync(logPath, "utf8"), wave2Expected);
+
+  // Wave 3: fresh compacted wave carries Wave 3 contract, Wave 2 masked log ref, and updated verification evidence.
+  const wave3Start = requests[4].input.map(inputText).join("\n");
+  assert.match(wave3Start, /Goal handoff for wave 3/);
+  assert.match(wave3Start, /<goal_contract>/);
+  assert.match(wave3Start, /"wave":3,"maxWaves":3/);
+  assert.match(wave3Start, /"deliverables":\["artifact\.txt"\]/);
+  assert.ok(wave3Start.includes(JSON.stringify(logPath)));
+  assert.match(wave3Start, /"recentTools":\[.*"tool":"bash"/);
+  assert.match(wave3Start, /"lastVerifyStatus":"fail"/);
+  assert.match(wave3Start, /"rejectedCompletions":1/);
+  assert.match(wave3Start, /"lastError":"wave-check: unexpected draft-v2/);
+  assert.match(wave3Start, /"gitStatus":"[^"]*\?\? artifact\.txt/);
+  assert.match(wave3Start, /Start wave 3 from the handoff/);
+  assert.doesNotMatch(wave3Start, /Missing \(deliverable artifact\.txt\)|"lastError":"wave-check: missing artifact\.txt/);
+
+  // Wave 3: completion accepted on the final wave with deliverable verified on disk.
+  assert.match(lastOutput(requests[6]), /Completion requested/);
+  assert.equal(readFileSync(path.join(rpc.cwd, "artifact.txt"), "utf8"), "verified-v3\n");
+
+  const entries = await rpc.entries();
+  const waves = entries.filter(entry => entry.type === "compaction");
+  assert.equal(waves.length, 2);
+  assert.match(String(waves[0].summary), /Goal handoff for wave 2/);
+  assert.match(String(waves[1].summary), /Goal handoff for wave 3/);
+  for (const wave of waves) {
+    assert.ok(isRecord(wave.details) && wave.details.source === WAVE_SOURCE);
+  }
+  const earlyCompletes = entries.filter(entry => entry.customType === STATE_TYPE && isRecord(entry.data) &&
+    isRecord(entry.data.goal) && entry.data.goal.status === "complete" && Number(entry.data.goal.currentWave) < 3);
+  assert.deepEqual(earlyCompletes, []);
+
+  assert.equal(rpc.state.goal?.status, "complete");
+  assert.equal(rpc.state.goal?.currentWave, 3);
+  assert.equal(rpc.state.goal?.totalTurns, 7);
+  assert.equal(rpc.state.goal?.lastVerifyStatus, "pass");
+  assert.equal(rpc.state.goal?.lastVerifySummary, "PASS");
+  assert.equal(rpc.state.goal?.falseDoneIntercepts, 1);
+  assert.equal(rpc.state.goal?.maskedToolOutputs, 1);
+  assert.deepEqual(rpc.state.goal?.recentMaskedLogs, [
+    { tool: "bash", path: logPath, savedBytes: rpc.state.goal?.maskedBytesSaved },
+  ]);
   rpc.checkClean();
 });
 
