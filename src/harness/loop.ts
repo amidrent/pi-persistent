@@ -1,18 +1,16 @@
 import { setImmediate as nextTick } from "node:timers/promises";
 import { matchesKey } from "@earendil-works/pi-tui";
-import type { Api, AssistantMessage, Model, Usage } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type {
   AgentBeforeSettleEvent, BeforeAgentStartEvent, BoundaryResult, BoundaryState, CompactionEntryDraft,
   ContextEvent, ContextEventResult, ExtensionAPI, ExtensionCommandContext, ExtensionContext,
   SessionBeforeCompactEvent, SessionStartEvent, ToolCallEventResult, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
-  CONTRACT_ANCHOR_TYPE, EVENT_TYPE, isRecord, STATE_TYPE, WAVE_SOURCE, type BudgetReason, type GoalEventKind,
+  CONTRACT_ANCHOR_TYPE, EVENT_TYPE, STATE_TYPE, WAVE_SOURCE, type BudgetReason, type GoalEventKind,
   type GoalState, type PersistedContractAnchor, type ToolActivityEntry,
 } from "../types.ts";
-import {
-  resolveAutoWaveThresholdTokens, resolveCompactionSettings, resolveCustomFooterEnabled, resolveEffectiveThresholds,
-} from "../state/pi-config.ts";
+import { resolveCustomFooterEnabled, resolveEffectiveThresholds } from "../state/pi-config.ts";
 import { activeWallSec, effectiveVerifyDeadlineMs, hardLimit, remainingWallMs, restoreContractAnchor, SessionState } from "../state/store.ts";
 import { anchorDigest } from "../model-layer/controls.ts";
 import { syncVirtualModelsFromRegistry } from "../model-layer/virtual-models.ts";
@@ -24,346 +22,43 @@ import { normalizeVisibleText, turnDigest } from "../verify/normalize.ts";
 import { runVerification, type VerificationResult } from "../verify/runner.ts";
 import { createPersistentFooter, formatOverrideWarning, updateStatusBar } from "../ui/render.ts";
 import { applyFlags } from "./commands.ts";
+import {
+  CANCELLED_START, CONTRACT_TYPE, contractPosition, correlation, endsWithGoalUpdate, externalInput, isContract,
+  isForeignCompactionGuard, lastAssistant, latestCompaction, pendingInput, pursuitDetails, pursuitTrigger, sameRequest,
+  summaryIndex, triggerKey, visible, type GoalStart, type Turn,
+} from "./context-anchor.ts";
+import {
+  countFailure, hasProvenWorkspaceChange, isHardQuotaExhaustion, isPayloadTooLarge, observeRpcClose, permanentErrors,
+  permanentStatuses, rateLimited, retryableStatuses,
+} from "./errors.ts";
 import type { LoopHost, PendingCreate, PursuitKind } from "./host.ts";
 import { branchBeforeLatestCompaction, collectToolActivity } from "./invariants.ts";
+import {
+  contextWaveDue, estimatePayloadBytes, hasSafeReplyHeadroom, LAYER1_WARN_BYTE_THRESHOLD, tokenDeltaFromUsage,
+  turnsWaveDue, waveBudgetExhausted,
+} from "./payload.ts";
 import { goalMessage, mechanical, renderCompactGoalContract, waveHandoff } from "./prompts.ts";
 import { recordVerification, syncGoalTools } from "./tools.ts";
+
+export { estimatePayloadBytes, tokenDeltaFromUsage };
 
 type Ctx = ExtensionContext;
 type Decision = BoundaryResult | undefined;
 type Audit = "complete" | "failed" | "cancelled" | "limit";
 type Message = ContextEvent["messages"][number];
-interface GoalStart { goalId: string; generation: number }
 interface DeferredPursuit extends GoalStart { kind: PursuitKind; sessionId: string; detach?: () => void }
 interface GoalContext { ctx: Ctx; goal: GoalState }
 interface AtBoundary extends GoalContext { event: AgentBeforeSettleEvent | TurnEndEvent; allowCompact?: true }
 interface AtIdle extends GoalContext { event?: never; allowCompact: false; snapshot: PassiveSnapshot }
 type Settlement = AtBoundary | AtIdle;
-interface Turn { id: string; message: AssistantMessage; requestSeq?: number }
 interface DeferredExternal extends GoalStart { turn: Turn; idle?: Promise<void> }
 interface PassiveSnapshot { deferred: DeferredExternal; pendingBlock?: string; hadToolWork: boolean }
 interface AuditTurn extends Turn { hadToolWork: boolean }
 interface ContractAnchor { goalId: string; compactionId: string | null; content: string; anchorDigest: string | null }
 interface PreparedCompaction { sessionId: string; goalId: string | null; unrelated: boolean; tools?: ToolActivityEntry[] }
 
-export function tokenDeltaFromUsage(usage?: Partial<Usage>): number {
-  if (!usage) return 0;
-  const total = usage.totalTokens;
-  if (typeof total === "number" && Number.isFinite(total)) return Math.max(0, Math.round(total));
-  const counts = [usage.input, usage.output, usage.cacheRead, usage.cacheWrite];
-  const sum = counts.reduce<number>((n, v) => n + (Number.isFinite(Number(v)) ? Number(v) : 0), 0);
-  return Math.max(0, Math.round(sum));
-}
-
-const AUTO_WAVE_BYTE_THRESHOLD = 44 * 1024 * 1024;
-const BYTE_REPLY_HEADROOM_CEILING = 48 * 1024 * 1024;
-const LAYER1_WARN_BYTE_THRESHOLD = 48 * 1024 * 1024;
-
-type EstimateTask =
-  | { kind: "value"; value: unknown }
-  | { kind: "exit"; object: object; start: number };
-
-export function estimatePayloadBytes(payload: unknown): number {
-  let total = 0;
-  const inStack = new WeakSet<object>();
-  const memo = new WeakMap<object, number>();
-  const stack: EstimateTask[] = [{ kind: "value", value: payload }];
-  while (stack.length) {
-    const task = stack.pop()!;
-    if (task.kind === "exit") {
-      memo.set(task.object, total - task.start);
-      inStack.delete(task.object);
-      continue;
-    }
-    const value = task.value;
-    if (value === null) {
-      total += 4;
-      continue;
-    }
-    if (typeof value === "string") {
-      total += Buffer.byteLength(value, "utf8") + 2;
-      continue;
-    }
-    if (typeof value === "number" || typeof value === "boolean") {
-      total += String(value).length;
-      continue;
-    }
-    if (typeof value !== "object") continue;
-    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
-      total += value.byteLength;
-      continue;
-    }
-    if (inStack.has(value)) continue;
-    const cached = memo.get(value);
-    if (cached !== undefined) {
-      total += cached;
-      continue;
-    }
-    inStack.add(value);
-    const start = total;
-    if (Array.isArray(value)) {
-      total += 2 + Math.max(0, value.length - 1);
-      stack.push({ kind: "exit", object: value, start });
-      for (let i = value.length - 1; i >= 0; i--) {
-        const element = value[i];
-        stack.push({ kind: "value", value: element === undefined ? null : element });
-      }
-      continue;
-    }
-    const entries: [string, unknown][] = [];
-    for (const key of Object.keys(value)) {
-      const child = (value as Record<string, unknown>)[key];
-      if (child === undefined) continue;
-      entries.push([key, child]);
-    }
-    total += 2 + Math.max(0, entries.length - 1);
-    for (const [key] of entries) total += Buffer.byteLength(key, "utf8") + 3;
-    stack.push({ kind: "exit", object: value, start });
-    for (let i = entries.length - 1; i >= 0; i--) stack.push({ kind: "value", value: entries[i][1] });
-  }
-  return total;
-}
-
-function contextWaveDue(goal: GoalState, ctx: Ctx, settings: unknown, lastPayloadBytes: number | null): boolean {
-  if (!goal.wavesDisabled && goal.waveContextPct === "auto" &&
-      lastPayloadBytes !== null && lastPayloadBytes >= AUTO_WAVE_BYTE_THRESHOLD) return true;
-  const usage = ctx.getContextUsage();
-  if (!usage || usage.tokens == null || !(usage.contextWindow > 0)) return false;
-  if (goal.waveContextPct === "auto") {
-    const compaction = resolveCompactionSettings(settings, ctx.model);
-    return usage.tokens >= resolveAutoWaveThresholdTokens(usage.contextWindow, compaction);
-  }
-  if (usage.percent === null) return false;
-  return (usage.percent ?? usage.tokens / usage.contextWindow * 100) >= goal.waveContextPct;
-}
-
-function turnsWaveDue(goal: GoalState): boolean {
-  return goal.maxTurnsPerWave > 0 && goal.turnsInWave >= goal.maxTurnsPerWave;
-}
-
-function waveBudgetExhausted(goal: GoalState): boolean {
-  return goal.maxWaves > 0 && goal.currentWave >= goal.maxWaves;
-}
-
-function hasSafeReplyHeadroom(ctx: Ctx, settings: unknown, lastPayloadBytes: number | null): boolean {
-  if (lastPayloadBytes !== null && lastPayloadBytes >= BYTE_REPLY_HEADROOM_CEILING) return false;
-  const usage = ctx.getContextUsage();
-  if (!usage || !(usage.contextWindow > 0)) return true;
-  const compaction = resolveCompactionSettings(settings, ctx.model);
-  if (!compaction.enabled) return usage.tokens == null || usage.tokens < usage.contextWindow;
-  const compactAt = usage.contextWindow - compaction.reserveTokens;
-  return compactAt > 0 && (usage.tokens == null || usage.tokens < compactAt);
-}
-
-function endsWithGoalUpdate(event: TurnEndEvent): boolean {
-  const last = event.toolResults.at(-1);
-  return last?.toolName === "update_goal" && last.isError === false;
-}
-
-function correlation(details: unknown): details is GoalStart & Record<string, unknown> {
-  return isRecord(details) && typeof details.goalId === "string" && typeof details.generation === "number";
-}
-
-function pursuitDetails(details: unknown): details is GoalStart {
-  if (!correlation(details)) return false;
-  const { kind } = details;
-  return kind === "active" || kind === "resumed" || kind === "continuation";
-}
-
-function pursuitTrigger(event: BeforeAgentStartEvent): GoalStart | undefined {
-  if (event.messageType !== "custom" || event.message.customType !== EVENT_TYPE) return undefined;
-  const { details } = event.message;
-  return pursuitDetails(details) ? details : undefined;
-}
-
-function triggerKey({ goalId, generation }: GoalStart): string {
-  return `${goalId}:${generation}`;
-}
-
-const CANCELLED_START = "pi-persistent-cancelled-start";
-
-const CONTRACT_TYPE = "pi-persistent-contract";
-
-function externalInput(message: Message): boolean {
-  return message.role === "user" || (message.role === "custom" &&
-    message.customType !== EVENT_TYPE && message.customType !== CONTRACT_TYPE);
-}
-
-// Pi merges real extension steering and passive notes into the same preview.
-// Only the next turn or agent_settled tells us which one it was.
-function pendingInput(ctx: Ctx, event: BoundaryState) {
-  const user = ctx.hasPendingMessages();
-  const external = user || (event.context.pendingMessages?.some(externalInput) ?? false);
-  return { user, external };
-}
-
 function lostIdle(at: Settlement): boolean {
   return at.allowCompact === false && (!at.ctx.isIdle() || at.ctx.hasPendingMessages());
-}
-
-function isForeignCompactionGuard(message: Message, compactionId: string | null): boolean {
-  return compactionId !== null && message.role === "custom" && message.display === false &&
-    message.customType !== CONTRACT_TYPE && message.customType !== EVENT_TYPE &&
-    isRecord(message.details) && message.details.compactionId === compactionId;
-}
-
-function isContract(message: Message): boolean {
-  return message.role === "custom" && message.customType === CONTRACT_TYPE;
-}
-
-// Pi can report the first entry with an equal summary in session_compact.
-// Bind to the actual projected boundary and message, not the event's entry.
-function latestCompaction(ctx: Ctx): { id: string; digest: string } | undefined {
-  const manager = ctx.sessionManager;
-  if (typeof manager.buildSessionProjection === "function") {
-    const first = manager.buildSessionProjection()?.entries[0];
-    if (first?.sourceEntry.type !== "compaction" || typeof first.sourceEntry.id !== "string") return undefined;
-    const summary = first.messages.find(m => m.role === "compactionSummary");
-    return summary ? { id: first.sourceEntry.id, digest: anchorDigest(summary) } : undefined;
-  }
-  const entries = manager.getBranch();
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i];
-    if (entry?.type !== "compaction" || typeof entry.id !== "string" || typeof entry.summary !== "string") continue;
-    const summary = { role: "compactionSummary", summary: entry.summary, tokensBefore: entry.tokensBefore,
-      timestamp: new Date(entry.timestamp).getTime() };
-    return { id: entry.id, digest: anchorDigest(summary) };
-  }
-  return undefined;
-}
-
-function summaryIndex(messages: ContextEvent["messages"]): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "compactionSummary") return i;
-  }
-  return -1;
-}
-
-// Pi projects the latest summary, then retained entries, then post-compaction messages.
-// Count actual contributions (including context edits), not raw branch positions.
-function boundaryPosition(ctx: Ctx, keep: (message: Message) => boolean): number {
-  const projection = ctx.sessionManager.buildSessionProjection?.();
-  const compaction = projection?.entries[0]?.sourceEntry;
-  if (!projection || compaction?.type !== "compaction") return 0;
-  const counts = new Map<string, number>();
-  for (const { sourceEntry, messages } of projection.entries) {
-    if (messages.length) counts.set(sourceEntry.id, messages.filter(m => m.role !== "system" && keep(m)).length);
-  }
-  let position = 0;
-  for (const entry of ctx.sessionManager.getBranch()) {
-    position += counts.get(entry.id) ?? 0;
-    if (entry.id === compaction.id) return position;
-  }
-  return 0;
-}
-
-function contractPosition(ctx: Ctx, messages: Message[], summary: number,
-  boundary: { keep: (message: Message) => boolean; compactionId: string | null }): number {
-  let at = Math.min(Math.max(summary + 1, boundaryPosition(ctx, boundary.keep)), messages.length);
-  while (at < messages.length) {
-    const message = messages[at];
-    if (message.role !== "toolResult" && !isForeignCompactionGuard(message, boundary.compactionId)) break;
-    at++;
-  }
-  return at;
-}
-
-function visible(message?: AssistantMessage): string {
-  return message?.content.filter(item => item.type === "text").map(item => item.text).join("\n") ?? "";
-}
-
-function lastAssistant(event: BoundaryState): Turn | undefined {
-  const entries = event.context.contextEntries;
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const { sourceEntry, messages } = entries[i];
-    const message = messages.find(m => m.role === "assistant");
-    if (message) return { message, id: sourceEntry.id };
-  }
-  return undefined;
-}
-
-function sameRequest(meta: RequestMeta, turn: Turn | undefined, last: Turn | undefined): turn is Turn {
-  if (!turn || !last || last.id !== turn.id || last.requestSeq !== meta.requestSeq) return false;
-  const { message } = turn;
-  return message.stopReason === "error" && message.model === meta.modelId &&
-    message.api === meta.wireRoute && message.provider === meta.provider;
-}
-
-// A successful HTTP handshake can still carry a permanent API error in SSE.
-// Match status syntax, not arbitrary numbers in validation messages.
-const permanentErrors = [
-  /^(?:http(?:\/\d(?:\.\d)?)?\s+)?(?:400|401|403|404)\b/i,
-  /\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?)\s*[:=(]?\s*(?:400|401|403|404)\b|\(\s*(?:400|401|403|404)\s*\)/i,
-  /\b(?:invalid_request_error|authentication_error|permission_error|not_found_error)\b/i,
-];
-const permanentStatuses = [400, 401, 403, 404];
-const retryableStatuses = [408, 500, 502, 503, 504, 520, 522, 524, 525, 529];
-const transientErrors = [
-  /^(?:http(?:\/\d(?:\.\d)?)?\s+)?(?:408|500|502|503|504|520|522|524|525|529)\b/i,
-  /\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]?code)?|error(?:[ _-]?code)?)\s*[:=(]?\s*(?:408|500|502|503|504|520|522|524|525|529)\b|\(\s*(?:408|500|502|503|504|520|522|524|525|529)\s*\)/i,
-  /\b(?:502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b/i,
-  /stream ended before a terminal response event/i,
-  /(?:temporarily|service)[ _-]unavailable|subscription_sharing_user_unavailable/i,
-  /\bUNAVAILABLE\b/,
-];
-const transportErrors = [
-  /(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN)(?![a-z0-9_])/i,
-  /fetch failed|socket hang up|socket connection was closed|connection reset by peer|connection[ _-](?:error|refused|lost|closed)|other side closed/i,
-  /websocket[ _-](?:closed|error|connection[ _-]limit[ _-]reached)/i,
-  /stream disconnected before completion|stream ended before message_stop|ended the response before it was complete|upstream_stream_read_error|upstream[ _-]request[ _-]failed/i,
-  /(?:server|internal)[ _-]error|request timed out|\btimed out\b/i,
-];
-const hardQuotaErrors = [
-  /\b(?:GoUsageLimitError|FreeUsageLimitError|insufficient_quota)\b/i,
-  /Monthly usage limit reached|Monthly Google AI Ultra allowance reached/i,
-  /reached (?:your monthly|today's) .*?(?:allowance|limit)/i,
-  /is not available on the .* plan|out of budget/i,
-];
-
-function isPayloadTooLarge(status: number | null, text: string): boolean {
-  return status === 413 ||
-    /^(?:[\w -]+ API error \(413\):|413(?:\s|:|$))/i.test(text) ||
-    /(?<![a-z0-9_])request_too_large(?![a-z0-9_])/i.test(text) ||
-    /decoded body exceeds \d+ bytes/i.test(text) ||
-    /request bodies must be at most/i.test(text);
-}
-
-function isHardQuotaExhaustion(text: string): boolean {
-  return hardQuotaErrors.some(pattern => pattern.test(text));
-}
-
-function rateLimited(status: number | null, text: string): boolean {
-  if (status !== null && (status === 429 || retryableStatuses.includes(status))) return true;
-  if (status !== null && permanentStatuses.includes(status)) return false;
-  if (permanentErrors.some(pattern => pattern.test(text))) return false;
-  return /\b429\b|(?:usage|rate)[ _-]limit|overloaded/i.test(text) ||
-    transientErrors.some(pattern => pattern.test(text)) || transportErrors.some(pattern => pattern.test(text));
-}
-
-function countFailure(goal: GoalState, hash: string): void {
-  goal.noProgressStreak = goal.lastErrorHash === hash ? goal.noProgressStreak + 1 : 1;
-  goal.lastErrorHash = hash;
-}
-
-function hasProvenWorkspaceChange(goal: GoalState, result: VerificationResult): boolean {
-  if (goal.initialWorkspaceFpState === "legacy") return true;
-  if (goal.initialWorkspaceFpState === "incomplete") return false;
-  if (goal.initialWorkspaceFpVersion !== 2) return false;
-  const { preFp, postFp } = result;
-  return preFp.complete && postFp.complete &&
-    (preFp.fp !== goal.initialWorkspaceFp || postFp.fp !== goal.initialWorkspaceFp);
-}
-
-// Pi 1.10 RPC waits for idle before session_shutdown. Observe close only while
-// work is outstanding; never read stdin or change default signal handling.
-function observeRpcClose(abort: () => void): () => void {
-  const signals = (["SIGTERM", "SIGHUP"] as const).filter(s => process.listenerCount(s) > 0);
-  process.stdin.once("end", abort);
-  for (const signal of signals) process.once(signal, abort);
-  return () => {
-    process.stdin.off("end", abort);
-    for (const signal of signals) process.off(signal, abort);
-  };
 }
 
 export class GoalLoop implements LoopHost {
