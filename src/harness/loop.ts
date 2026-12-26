@@ -913,6 +913,7 @@ export class GoalLoop implements LoopHost {
     // agent_settled isIdle() is already true and a new wait would resolve early.
     this.quotaIdle = this.settlementIdle ?? this.waitForQuotaIdle?.(at.ctx);
     if (!this.quotaIdle) return this.finish(at, "usage_limited");
+    void this.quotaIdle.catch(() => {});
     goal.quotaWaits++;
     goal.nextRetryAt = Date.now() + goal.quotaBackoffSec * Math.min(4, goal.quotaWaits) * 1000;
     return this.finish(at);
@@ -1051,10 +1052,9 @@ export class GoalLoop implements LoopHost {
     const { user, external } = pendingInput(at.ctx, at.event);
     if (user) this.discardPendingSettlement();
     else if (external) {
-      this.deferredExternal = {
-        goalId: at.goal.id, generation: this.state.goalGeneration, turn,
-        idle: this.deferredExternal?.idle ?? this.settlementIdle ?? this.waitForQuotaIdle?.(at.ctx),
-      };
+      const idle = this.deferredExternal?.idle ?? this.settlementIdle ?? this.waitForQuotaIdle?.(at.ctx);
+      void idle?.catch(() => {});
+      this.deferredExternal = { goalId: at.goal.id, generation: this.state.goalGeneration, turn, idle };
     }
     return external;
   }
@@ -1159,7 +1159,12 @@ export class GoalLoop implements LoopHost {
     const remaining = Math.max(0, goal.nextRetryAt! - Date.now());
     clearTimeout(this.state.backoffTimer);
     const timer = setTimeout(async () => {
-      await idle;
+      try {
+        await idle;
+      } catch {
+        if (this.state.backoffTimer === timer) this.state.backoffTimer = undefined;
+        return;
+      }
       // Queued pause/clear/input may have run after the timer fired, before
       // Pi resolved the original idle promise. Never touch a stale context.
       if (this.state.backoffTimer !== timer) return;

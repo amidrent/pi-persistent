@@ -1973,6 +1973,38 @@ test("settlement barrier: rejected idle wait clears reservation and does not blo
   assert.equal(h.triggers.length, 1);
 });
 
+test("settlement barrier: rejected idle wait during quota retry clears backoff timer without unhandled rejection", async t => {
+  const h = new Host(t);
+  let rejectIdle!: (error: Error) => void;
+  const failing = new Promise<void>((_, reject) => { rejectIdle = reject; });
+  await h.command("--quota-backoff 1 --quota-waits 2 retry-reject");
+  h.idle = false;
+  Object.assign(h.ctx, { waitForIdle: () => failing });
+  h.begin(h.startMessage);
+  await h.turn(assistant("", "503 Service Unavailable"), { status: 503 });
+  const decision = await h.settle();
+  assert.equal(decision?.continue, false);
+  assert.equal(h.goal.status, "usage_limited");
+  assert.equal(h.goal.quotaWaits, 1);
+  h.goal.nextRetryAt = Date.now();
+  h.idle = true;
+  h.fire("agent_settled", { aborted: false });
+  assert.ok(h.state.backoffTimer);
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    rejectIdle(new Error("idle rejected"));
+    await delay(25);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+  assert.deepEqual(unhandled, []);
+  assert.equal(h.state.backoffTimer, undefined);
+  assert.equal(h.goal.status, "usage_limited");
+  assert.equal(h.triggers.length, 1);
+});
+
 test("multi-turn U ignores deferred persistent B across native compaction and delayed settlement", async t => {
   const h = new Host(t);
   const releaseIdle = holdIdle(h);
