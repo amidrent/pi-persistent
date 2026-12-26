@@ -236,12 +236,13 @@ const goalDescription = "Start, inspect, pause, resume, rotate or clear a verifi
 function bindGoalCommand(loop: LoopHost) {
   let wait: ExtensionCommandContext["waitForIdle"] | undefined;
   let acquiring = false;
-  loop.waitForQuotaIdle = ctx => {
+  loop.waitForQuotaIdle = (ctx, acquire = true) => {
     if (ctx && "waitForIdle" in ctx && typeof ctx.waitForIdle === "function") return ctx.waitForIdle();
     // Tool-created and restored goals may never have seen a command context. Pi 1.10
     // dispatches registered commands synchronously before input handling, even while busy.
     // Only invoke our resolved command, never submit an unresolved prompt to the model.
-    if (!wait) {
+    if (!wait && acquire) {
+      if (typeof loop.pi.getCommands !== "function") return undefined;
       const commands = loop.pi.getCommands().filter(c => c.source === "extension" &&
         /^goal(?::\d+)?$/.test(c.name) && c.description === goalDescription);
       if (commands.length !== 1) return undefined;
@@ -253,7 +254,10 @@ function bindGoalCommand(loop: LoopHost) {
   };
   return async (args: string, ctx: ExtensionCommandContext) => {
     wait = ctx.waitForIdle?.bind(ctx);
-    if (!acquiring) await goalCommand(loop, args, ctx);
+    if (acquiring) return;
+    // Confirmation or baseline capture may finish during a downstream settlement handler.
+    loop.reserveIdle(ctx);
+    await goalCommand(loop, args, ctx);
   };
 }
 

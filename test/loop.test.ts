@@ -276,13 +276,14 @@ function holdIdle(h: Host) {
   };
 }
 
-async function orderedRunner(h: Host, handlers: Record<string, Handler>, first = false) {
+async function orderedRunner(h: Host, handlers: Record<string, Handler>, first = false, bridge?: Handler) {
   const { ExtensionRunner, SessionManager, createExtensionRuntime } = await import("@earendil-works/pi-coding-agent");
   const extension = (name: string, map: [string, Handler][]) => ({
     path: name, handlers: new Map(map.map(([event, handler]) => [event, [handler]])),
   });
   const ordered = [extension("persistent", [...h.handlers]), extension("observer", Object.entries(handlers))];
   if (first) ordered.reverse();
+  if (bridge) ordered.push(extension("bridge", [["agent_settled", bridge]]));
   const runner = new ExtensionRunner(ordered as unknown as ConstructorParameters<typeof ExtensionRunner>[0],
     createExtensionRuntime(), h.cwd, SessionManager.inMemory(h.cwd), h.ctx.modelRegistry);
   runner.createContext = () => h.ctx;
@@ -1932,6 +1933,45 @@ async function assertUnrelatedTurn(h: Host) {
   assert.equal(h.goal.totalTurns, 0);
   assert.equal(h.goal.maskedToolOutputs, 0);
 }
+
+test("settlement barrier: goal preparation finishing in a slow handler cannot trigger before downstream agent_settled", async t => {
+  const h = new Host(t);
+  const idle = latch();
+  h.idle = false;
+  Reflect.deleteProperty(h.ctx, "waitForIdle"); // Only command contexts expose waitForIdle in Pi 1.10/1.11.
+  h.begin();
+  // Model a host that marks busy immediately on triggerTurn so Pi's own queue cannot mask an early trigger.
+  h.ctx.isIdle = () => h.idle && !h.triggers.length;
+  const commandCtx = { ...h.ctx, waitForIdle: () => h.idle ? Promise.resolve() : idle.ready };
+  let bridgeIdle: boolean | undefined;
+  const runner = await orderedRunner(h, {
+    agent_settled: async () => { await creating; await nextTick(); },
+  }, false, (_, ctx) => { bridgeIdle = ctx.isIdle(); });
+  const creating = h.commands.get("goal")!("--verify false prepare", commandCtx);
+  assert.ok(h.loop.pendingCreate);
+  h.idle = true;
+  await runner.emit({ type: "agent_settled", aborted: false });
+  assert.equal(bridgeIdle, true);
+  assert.equal(h.triggers.length, 0);
+  idle.release();
+  await nextTick();
+  assert.equal(h.triggers.length, 1);
+});
+
+test("settlement barrier: rejected idle wait clears reservation and does not block subsequent dispatch", async t => {
+  const h = new Host(t);
+  h.idle = false;
+  let rejectIdle!: (error: Error) => void;
+  const failing = new Promise<void>((_, reject) => { rejectIdle = reject; });
+  Object.assign(h.ctx, { waitForIdle: () => failing });
+  h.fire("agent_start");
+  rejectIdle(new Error("aborted"));
+  await nextTick();
+  h.idle = true;
+  Object.assign(h.ctx, { waitForIdle: () => Promise.resolve() });
+  await h.command("recover after rejected idle wait");
+  assert.equal(h.triggers.length, 1);
+});
 
 test("multi-turn U ignores deferred persistent B across native compaction and delayed settlement", async t => {
   const h = new Host(t);
