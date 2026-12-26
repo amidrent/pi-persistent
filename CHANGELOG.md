@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.1 — 2026-12-26
+
+- Reserve the active run's `waitForIdle()` barrier while busy (`agent_start` and `/goal` command entry) so deferred goal dispatch, quota retries, and passive settlements wait for all downstream `agent_settled` handlers before starting a new turn.
+- Avoid self-dispatching `/goal status` inside `awaitIdleAndDispatch` on minimal hosts without `waitForIdle`/`getCommands`, and handle rejected idle waits cleanly in `reserveIdle`, `awaitIdleAndDispatch`, and `scheduleRetry` without leaving stale timers or unhandled rejections.
+
 ## 1.3.0 — 2026-12-26
 
 - Add `/goal --escalate-persistent` to start eligible goals at the current effort and automatically escalate mid-conversation to goal-owned persistent reasoning (preserving the prompt cache prefix via positional `configuration_update`) after a failed verification or entry into wave 2+.
