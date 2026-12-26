@@ -65,8 +65,9 @@ export class GoalLoop implements LoopHost {
   readonly state = new SessionState();
   readonly wire = new WireAdapter();
   pendingCreate?: PendingCreate;
-  waitForQuotaIdle?: (ctx?: ExtensionContext) => Promise<void> | undefined;
+  waitForQuotaIdle?: LoopHost["waitForQuotaIdle"];
   private quotaIdle?: Promise<void>;
+  private settlementIdle?: Promise<void>;
   private runOwner: "none" | "unrelated" | { goalId: string } = "none";
   private activeGoalThisTurnId: string | null = null;
   private pendingGoalStart: GoalStart | null = null;
@@ -369,10 +370,22 @@ export class GoalLoop implements LoopHost {
     this.send(kind, goal, true);
   }
 
+  // Pi reports idle throughout agent_settled. Only a wait registered while busy
+  // spans downstream handlers, including on abort (no agent_before_settle).
+  reserveIdle(ctx: Ctx): void {
+    if (this.settlementIdle || ctx.isIdle()) return;
+    const idle = this.waitForQuotaIdle?.(ctx, false);
+    if (!idle) return;
+    this.settlementIdle = idle;
+    void idle.finally(() => {
+      if (this.settlementIdle === idle) this.settlementIdle = undefined;
+    }).catch(() => {});
+  }
+
   dispatchPursuit(ctx: Ctx | ExtensionCommandContext, kind: PursuitKind, goal: GoalState): void {
     this.clearDeferred();
     if (this.rpcClosing || !this.withinBudget(ctx, goal)) return;
-    if (ctx.isIdle()) return this.startImmediatePursuit(ctx, kind, goal);
+    if (!this.settlementIdle && ctx.isIdle()) return this.startImmediatePursuit(ctx, kind, goal);
     const deferred: DeferredPursuit = {
       goalId: goal.id, generation: goal.generation, kind, sessionId: ctx.sessionManager.getSessionId(),
     };
@@ -388,9 +401,14 @@ export class GoalLoop implements LoopHost {
   }
 
   private async awaitIdleAndDispatch(ctx: Ctx | ExtensionCommandContext, deferred: DeferredPursuit): Promise<void> {
-    while (this.deferredPursuit === deferred && !ctx.isIdle()) {
-      if ("waitForIdle" in ctx && typeof ctx.waitForIdle === "function") await ctx.waitForIdle();
-      if (this.deferredPursuit === deferred && !ctx.isIdle()) await nextTick();
+    while (this.deferredPursuit === deferred && (this.settlementIdle || !ctx.isIdle())) {
+      const idle = this.settlementIdle ?? this.waitForQuotaIdle?.(ctx, false);
+      if (idle) {
+        try { await idle; } catch { /* Session shutdown or abort interrupted the wait. */ }
+      }
+      // Minimal hosts may lack command contexts. Pi itself also queues triggerTurn
+      // during settlement; yielding here avoids spinning if idle has not cleared yet.
+      if (this.deferredPursuit === deferred && (this.settlementIdle || !ctx.isIdle())) await nextTick();
     }
     // Check identity before touching a possibly invalidated Pi context.
     if (this.deferredPursuit === deferred) this.dispatchDeferred(ctx, deferred);
@@ -485,6 +503,7 @@ export class GoalLoop implements LoopHost {
   private resetSession(): void {
     this.cancelSessionWork();
     this.resetRun();
+    this.settlementIdle = undefined;
     this.resetProgress();
     this.inFlightBoundaryDraftGen = null;
     this.cancelledPendingStarts.clear();
@@ -892,8 +911,9 @@ export class GoalLoop implements LoopHost {
     if (goal.quotaWaits >= goal.maxQuotaWaits) return this.finish(at, "usage_limited");
     // Reserve the busy session's idle promise now, without awaiting it. During
     // agent_settled isIdle() is already true and a new wait would resolve early.
-    this.quotaIdle = this.waitForQuotaIdle?.(at.ctx);
+    this.quotaIdle = this.settlementIdle ?? this.waitForQuotaIdle?.(at.ctx);
     if (!this.quotaIdle) return this.finish(at, "usage_limited");
+    void this.quotaIdle.catch(() => {});
     goal.quotaWaits++;
     goal.nextRetryAt = Date.now() + goal.quotaBackoffSec * Math.min(4, goal.quotaWaits) * 1000;
     return this.finish(at);
@@ -1032,10 +1052,9 @@ export class GoalLoop implements LoopHost {
     const { user, external } = pendingInput(at.ctx, at.event);
     if (user) this.discardPendingSettlement();
     else if (external) {
-      this.deferredExternal = {
-        goalId: at.goal.id, generation: this.state.goalGeneration, turn,
-        idle: this.deferredExternal?.idle ?? this.waitForQuotaIdle?.(at.ctx),
-      };
+      const idle = this.deferredExternal?.idle ?? this.settlementIdle ?? this.waitForQuotaIdle?.(at.ctx);
+      void idle?.catch(() => {});
+      this.deferredExternal = { goalId: at.goal.id, generation: this.state.goalGeneration, turn, idle };
     }
     return external;
   }
@@ -1140,7 +1159,12 @@ export class GoalLoop implements LoopHost {
     const remaining = Math.max(0, goal.nextRetryAt! - Date.now());
     clearTimeout(this.state.backoffTimer);
     const timer = setTimeout(async () => {
-      await idle;
+      try {
+        await idle;
+      } catch {
+        if (this.state.backoffTimer === timer) this.state.backoffTimer = undefined;
+        return;
+      }
       // Queued pause/clear/input may have run after the timer fired, before
       // Pi resolved the original idle promise. Never touch a stale context.
       if (this.state.backoffTimer !== timer) return;
@@ -1307,6 +1331,7 @@ export class GoalLoop implements LoopHost {
     });
     pi.on("before_agent_start", (event, ctx) => this.beforeAgentStart(event, ctx));
     pi.on("agent_start", (_event, ctx) => {
+      this.reserveIdle(ctx);
       if (this.deferredExternal) this.discardPendingSettlement();
       this.cancel(ctx);
     });
