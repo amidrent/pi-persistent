@@ -17,11 +17,11 @@ Choose checks that cover the whole objective. Pi can automatically finish a goal
 
 Give the user the slash command when proposing shell verification, deliverables or wave controls. Keep secrets out of the command and goal text. The `create_goal` tool accepts only an objective and an optional explicit token budget. Never silently drop requested checks or replace an unfinished goal.
 
-Use `--escalate-persistent` instead of `--persistent` or `--no-persistent` to keep the current effort until verification fails or a later wave starts on a compatible model. `/persist off` cancels further escalation for this goal.
+Use `--escalate-persistent` instead of `--persistent` or `--no-persistent` to keep the current effort until mechanical verification fails or a later wave starts on a compatible model. `/persist off` cancels further escalation for this goal. Add `--verify-all` when you want every `--verify` command to run even after an earlier failure.
 
 Leave the defaults `--wave-turns 0 --wave-context auto` unless the user wants another trigger. Automatic rotation uses 85% of the window remaining after Pi's compaction reserve, or 75% of the full window if compaction is disabled or the reserve leaves no room. A positive `--wave-turns N` counts assistant turns, not individual tool calls. `--max-turns` is an alias; never combine the two. A fixed `--wave-context 80%` counts against the full window. Use `--no-waves` for manual rotation only.
 
-Saved goals keep their previous triggers. To change them, propose `/goal resume --wave-turns 0 --wave-context auto` and address any exhausted budget separately with the user's approval.
+Saved goals keep their previous triggers. To change them, propose `/goal resume --wave-turns 0 --wave-context auto` and address any exhausted budget separately with the user's approval (`--tokens 0`, `--wall 0`, or `--waves 0` clears the corresponding limit on resume).
 
 Before compaction or a wave change, use `update_goal({ status: "checkpoint", note })` to summarize proven progress, ruled-out hypotheses and next steps in at most 2,048 characters.
 

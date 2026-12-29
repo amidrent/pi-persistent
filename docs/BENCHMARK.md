@@ -26,12 +26,12 @@ All 4 harnesses received identical Docker task environments, identical bare task
 
 1. **`Pi Persistent` vs `Codex Persistent` (same model, same persistent protocol):**
    - **Higher resolve rate:** `10/10 (100%)` vs `8/10 (80%)`.
-   - **Lower cost on every task:** `$29.73` vs `$45.29` (**−34.4%** list-price equivalent), driven by **2.03× fewer total input tokens** (`25.48M` vs `51.73M`) thanks to Pi's leaner base prompt and tool surface.
-   - **Faster & zero timeouts:** `182.6 m` vs `195.7 m` (`−7%`), with zero `45m` agent timeouts (Codex hit the `45m` timeout on `ks-solver-cpp`, though its saved workspace still passed verification).
+   - **Lower cost on every task:** `$29.73` vs `$45.29` (**−34.4%** list-price equivalent), accompanied by **2.03× fewer total input tokens** (`25.48M` vs `51.73M`) in these `n=1` runs (no prompt/tool ablation was run to isolate individual harness factors).
+   - **Faster & zero timeouts:** `182.6 m` vs `195.7 m` (`−6.7%`), with zero `45m` agent timeouts (Codex hit the `45m` timeout on `ks-solver-cpp`, though its saved workspace still passed verification).
 2. **`Pi Persistent` vs `Pi Vanilla` (`10/10` vs `9/10`):**
    - `Pi Persistent` was the only arm to solve all 10 tasks, resolving the 24-hour `batched-eval-parity` task (`913 s`, `$2.63`) where both `Pi Vanilla` (`652 s`) and `Codex` (`1373 s`) failed on the same hidden oracle parity edge case.
-   - `Pi Vanilla (high)` solved 9/10 tasks **30% faster** (`127.5 m` vs `182.6 m`) and **37% cheaper** (`$18.72` vs `$29.73`) because persistent mode spends ~`1.65×` more output/reasoning tokens (`345.0 K` vs `208.6 K`) even on tasks that `high` already clears.
-   - **Practical guidance:** use `Pi Vanilla (high)` for routine tasks where speed and cost dominate, and switch to `Pi Persistent` for hard, subtle, or long-horizon tasks where extra verification depth pays off.
+   - Across all 10 tasks (including `batched-eval-parity`, which `Pi Vanilla` failed), `Pi Vanilla (high)` ran **30.2% faster** (`127.5 m` vs `182.6 m`) and **37.0% cheaper** at catalog list prices (`$18.72` vs `$29.73`). Restricted to the **9 tasks `Pi Vanilla` solved**, it ran **30.3% faster** (`116.7 m` vs `167.4 m`) and **38.1% cheaper** (`$16.79` vs `$27.10`). Persistent mode used both more input tokens (`25.48M` vs `16.53M`, `1.54×` across 10 tasks) and more output/reasoning tokens (`345.0 K` vs `208.6 K`, `1.65×` across 10 tasks).
+   - **Reading the comparisons:** “Faster” means less total wall time relative to the second arm in the pair. These runs do not isolate the effect of persistent reasoning from the other harness differences.
 3. **Cross-family reference (`AGY Neon xhigh`):**
    - Scored `9/10 (90%)` (`$32.99` list-price equivalent, `189.0 m`), passing both `24h` (`batched-eval-parity`) and `16h` (`rs-archive-clone`) while failing `ks-solver-cpp` on numerical accuracy.
 
@@ -125,7 +125,7 @@ Both arms passed `shadow-relay` and the 6-hour `wal-recovery-ordering` (`10 × 9
    - `gemini-helium`: no public API list price (`N/A (sub)`).
 4. **Scope limits:**
    - **Sample size:** `n = 1` pass@1 per `(task, arm)` cell across 10 selected CPU-only tasks (`3h–24h`), not a full 63-task multi-seed Terminal-Bench leaderboard submission.
-   - **Compaction / multi-wave horizon:** Peak Pi context across all 10 tasks reached `149.5K` tokens (`0` native compactions and `0` wave rotations below the `600K` / `510K` thresholds). Consequently, these results measure **Layer 1 persistent reasoning depth and harness efficiency**, not `>600K` compaction survival or multi-wave `/goal` handoffs. Multi-wave handoff mechanics (`Wave 1 → Wave 2 → Wave 3` contract carry-over, masked-log retention, verification evidence updates, and Wave 3 verified completion) are instead covered by the automated 3-wave RPC horizon regression test in [`test/rpc-integration.test.ts`](../test/rpc-integration.test.ts) — a deterministic loopback Pi RPC durability proof, not a hosted `>600K`-token benchmark.
+   - **Compaction / multi-wave horizon:** Peak Pi context across all 10 tasks reached `149.5K` tokens (`0` native compactions and `0` wave rotations below the `600K` / `510K` thresholds). These runs therefore do not test `>600K` compaction survival or multi-wave `/goal` handoffs. Multi-wave handoff mechanics (`Wave 1 → Wave 2 → Wave 3` contract carry-over, masked-log retention, verification evidence updates, and Wave 3 verified completion) are instead covered by the automated 3-wave RPC horizon regression test in [`test/rpc-integration.test.ts`](../test/rpc-integration.test.ts) — a deterministic loopback Pi RPC durability proof, not a hosted `>600K`-token benchmark.
    - **Antigravity arm:** `AGY Neon` ran vanilla Antigravity CLI `1.6.1` (`--effort xhigh`) without an external goal supervisor, matching the standard Antigravity Terminal-Bench setup.
 
 ## Archive: Earlier `v1.0.0` Micro-Benchmark (`B1–B3`)
