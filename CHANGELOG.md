@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.2 — 2026-12-30
+
+- Report the actual unfinished goal status (`active`, `paused`, `blocked`, `budget limited`, or `usage limited`) with concrete recovery commands when refusing a non-TUI `/goal` without `--replace`, including raising `--tokens`, `--wall`, or `--waves` when `budget_limited`, while keeping zero model turns, zero passive sends, zero blocking prompts, and no objective leakage.
+- Document the BB `0.52.0` `provider-pi` silent-notify boundary (measured with Pi `1.12.0`) and explicit recovery commands in `docs/TROUBLESHOOTING.md`, and expand unit, Pi RPC integration, doc, and mutation (`27/27`) tests.
+
 ## 1.3.1 — 2026-12-26
 
 - Reserve the active run's `waitForIdle()` barrier while busy (`agent_start` and `/goal` command entry) so deferred goal dispatch, quota retries, and passive settlements wait for all downstream `agent_settled` handlers before starting a new turn.
