@@ -4814,3 +4814,53 @@ test("custom footer unmounts even when /persist off cannot append state to disk"
   assert.deepEqual(h.footerCalls, ["mount", "unmount"]);
   assert.equal(h.footerComponent, undefined);
 });
+
+test("non-TUI repeated /goal reports the actual unfinished status without model turns, prompts, or objective leakage", async t => {
+  const statuses = ["active", "paused", "blocked", "budget_limited", "usage_limited"] as const;
+  for (const mode of ["rpc", "print", "json"] as const) {
+    for (const status of statuses) {
+      const h = new Host(t, mode);
+      const secret = "secret-objective-marker";
+      await h.command(secret);
+      if (status !== "active") {
+        h.state.transition(status);
+        if (status === "blocked") h.goal.blocker = "external blocker";
+        if (status === "budget_limited") h.goal.budgetExceededReason = "tokens";
+      }
+      const beforeSnapshot = structuredClone(h.state.snapshot());
+      const sentBefore = h.sent.length;
+      const triggersBefore = h.triggers.length;
+      const noticesBefore = h.notices.length;
+
+      for (const repeat of ["replacement attempt", secret]) {
+        const countBefore = h.notices.length;
+        await h.command(repeat);
+        assert.equal(h.confirmations, 0, `${mode}/${status}`);
+        assert.equal(h.sent.length, sentBefore, `${mode}/${status}`);
+        assert.equal(h.triggers.length, triggersBefore, `${mode}/${status}`);
+        assert.deepEqual(h.state.snapshot(), beforeSnapshot, `${mode}/${status}`);
+        assert.equal(h.notices.length, countBefore + 1, `${mode}/${status}`);
+        const notice = h.notices.at(-1)!;
+        assert.doesNotMatch(notice, /secret-objective-marker/, `${mode}/${status} leaked objective`);
+        if (status === "active") {
+          assert.equal(
+            notice,
+            "An unfinished goal is active. Pass --replace to replace it, run /goal clear first, or run /goal pause to stop it.",
+          );
+        } else if (status === "budget_limited") {
+          assert.equal(
+            notice,
+            "An unfinished goal is budget limited. Run /goal resume with a higher --tokens, --wall, or --waves limit to continue it, pass --replace to replace it, or run /goal clear first.",
+          );
+        } else {
+          const label = status.replaceAll("_", " ");
+          assert.equal(
+            notice,
+            `An unfinished goal is ${label}. Run /goal resume to continue it, pass --replace to replace it, or run /goal clear first.`,
+          );
+        }
+      }
+      assert.equal(h.notices.length, noticesBefore + 2);
+    }
+  }
+});

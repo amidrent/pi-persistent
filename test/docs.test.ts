@@ -343,6 +343,18 @@ test("stop guidance distinguishes an aborted goal turn from cancelling a passive
   assert.match(wall, /^Continues while `active`/);
 });
 
+test("docs/TROUBLESHOOTING.md documents the BB 0.52.0 provider-pi silent-notify boundary and explicit recovery", () => {
+  const troubleshooting = stripFencedBlocks(readRepoFile("docs/TROUBLESHOOTING.md"));
+  assert.match(troubleshooting, /BB `0\.52\.0`/);
+  assert.match(troubleshooting, /`provider-pi`/);
+  assert.match(troubleshooting, /`notify`/);
+  assert.match(troubleshooting, /`--tokens`, `--wall`, or `--waves`/);
+  assert.match(
+    troubleshooting,
+    /`\/goal --replace(?:\s+\.\.\.)?`[\s\S]*`\/goal clear`[\s\S]*`\/goal resume`|`\/goal resume`[\s\S]*`\/goal --replace(?:\s+\.\.\.)?`[\s\S]*`\/goal clear`/,
+  );
+});
+
 test("documented settings.json blocks parse and take live effect via pi-config helpers", () => {
   const docs = ["README.md", "docs/REFERENCE.md", "docs/TROUBLESHOOTING.md"];
   for (const docPath of docs) {

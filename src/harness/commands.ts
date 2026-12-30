@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { parseGoal, parsePersist } from "../state/parse.ts";
-import type { GoalRequest, GoalState, InitialBaseline, Limits, PersistCommand } from "../types.ts";
+import type { GoalRequest, GoalState, GoalStatus, InitialBaseline, Limits, PersistCommand } from "../types.ts";
 import { VerificationInterrupted } from "../verify/deliverables.ts";
 import { computeWorkspaceFingerprint } from "../verify/fingerprint.ts";
 import { resolveRoute } from "../model-layer/wire.ts";
@@ -104,16 +104,29 @@ async function persistCommand(loop: LoopHost, args: string, ctx: ExtensionContex
   ctx.ui.notify(describePersistent(loop, ctx), "info");
 }
 
-function needsConsent(current: GoalState | null, request: GoalRequest): current is GoalState {
+type UnfinishedStatus = Exclude<GoalStatus, "complete">;
+type UnfinishedGoal = GoalState & { status: UnfinishedStatus };
+
+function needsConsent(current: GoalState | null, request: GoalRequest): current is UnfinishedGoal {
   return current !== null && current.status !== "complete" && !request.replace;
 }
 
-async function canReplace(current: GoalState, request: GoalRequest, ctx: ExtensionContext, signal: AbortSignal) {
+function refusalMessage(status: UnfinishedStatus): string {
+  if (status === "active") {
+    return "An unfinished goal is active. Pass --replace to replace it, run /goal clear first, or run /goal pause to stop it.";
+  }
+  if (status === "budget_limited") {
+    return "An unfinished goal is budget limited. Run /goal resume with a higher --tokens, --wall, or --waves limit to continue it, pass --replace to replace it, or run /goal clear first.";
+  }
+  return `An unfinished goal is ${status.replaceAll("_", " ")}. Run /goal resume to continue it, pass --replace to replace it, or run /goal clear first.`;
+}
+
+async function canReplace(current: UnfinishedGoal, request: GoalRequest, ctx: ExtensionContext, signal: AbortSignal) {
   if (ctx.mode === "tui" && ctx.hasUI) {
     const text = `Current goal\n${current.objective}\n\nNew goal\n${request.objective}`;
     return ctx.ui.confirm("Replace active goal?", text, { signal });
   }
-  ctx.ui.notify("An unfinished goal is active. Pass --replace or run /goal clear first.", "warning");
+  ctx.ui.notify(refusalMessage(current.status), "warning");
   return false;
 }
 

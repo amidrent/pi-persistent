@@ -161,6 +161,18 @@ const mutants = [
     from: "goal.escalatePersistent !== true",
     to: "goal.escalatePersistent === true",
   },
+  {
+    id: "M26", file: "src/harness/commands.ts", test: "loop",
+    name: "non-TUI repeated /goal reports the actual unfinished status without model turns, prompts, or objective leakage",
+    from: '  if (status === "active") {',
+    to: '  if (status === "active" || Boolean(1)) {',
+  },
+  {
+    id: "M27", file: "src/harness/commands.ts", test: "loop",
+    name: "non-TUI repeated /goal reports the actual unfinished status without model turns, prompts, or objective leakage",
+    from: '  if (status === "budget_limited") {',
+    to: '  if (status === "budget_limited" && Boolean(0)) {',
+  },
 ];
 
 function copyRepository(dir) {
