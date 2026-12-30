@@ -1669,3 +1669,90 @@ for (const end of ["fork", "EOF", "SIGTERM", "SIGHUP", "ordinary"] as const) {
     rpc.checkClean();
   });
 }
+
+test("Pi RPC repeated /goal reports accurate status without model calls across unfinished states and allows recovery", async t => {
+  const rpc = await fixture(t, true, "persistence");
+  const expectSingleRefusal = async (message: string, expected: RegExp, extra: Json = {}) => {
+    const reqsBefore = rpc.local.requests.length;
+    const noticesBefore = rpc.notices.length;
+    const result = await rpc.call("prompt", { message, ...extra });
+    assert.equal(result.disposition, "handled", message);
+    assert.equal(rpc.local.requests.length, reqsBefore, `unexpected model turn for ${message}`);
+    assert.equal(rpc.notices.length, noticesBefore + 1, `expected single warning for ${message}`);
+    const notice = rpc.notices.at(-1)!;
+    assert.equal(rpc.events.filter(e => e.method === "notify").at(-1)?.notifyType, "warning", message);
+    assert.match(notice, expected, message);
+    assert.doesNotMatch(notice, /confidential-task-token/, message);
+  };
+
+  // Active (streaming steer, followUp, and same-text repeat)
+  rpc.local.plans.push("hold");
+  await rpc.command("/goal confidential-task-token");
+  await rpc.until(() => rpc.local.requests.length === 1, "active goal held");
+  const activeRe = /^An unfinished goal is active\. Pass --replace to replace it, run \/goal clear first, or run \/goal pause to stop it\.$/;
+  await expectSingleRefusal("/goal another task", activeRe, { streamingBehavior: "steer" });
+  await expectSingleRefusal("/goal confidential-task-token", activeRe, { streamingBehavior: "followUp" });
+  assert.equal(rpc.state.goal?.status, "active");
+
+  // Paused -> refusal -> intentional /goal resume completes -> identical text works after complete
+  await rpc.call("prompt", { message: "/goal pause", streamingBehavior: "steer" });
+  await rpc.until(() => rpc.settlements.length === 1, "pause settled");
+  assert.equal(rpc.state.goal?.status, "paused");
+  const pausedRe = /^An unfinished goal is paused\. Run \/goal resume to continue it, pass --replace to replace it, or run \/goal clear first\.$/;
+  await expectSingleRefusal("/goal new after pause", pausedRe);
+  await rpc.run("/goal resume", ["complete", "text"]);
+  assert.equal(rpc.state.goal?.status, "complete");
+  await rpc.run("/goal confidential-task-token", ["complete", "text"]);
+  assert.equal(rpc.state.goal?.status, "complete");
+
+  // Blocked -> refusal -> ordinary plain text and "/ goal" space still reach the model
+  await rpc.run("/goal --no-progress 1 --verify false blocked-task", ["text"]);
+  assert.equal(rpc.state.goal?.status, "blocked");
+  await expectSingleRefusal(
+    "/goal new after blocked",
+    /^An unfinished goal is blocked\. Run \/goal resume to continue it, pass --replace to replace it, or run \/goal clear first\.$/,
+  );
+  assert.equal((await rpc.run("ordinary prompt after refusal", ["text"])).length, 1);
+  assert.equal((await rpc.run("/ goal with leading space", ["text"])).length, 1);
+  assert.equal(rpc.state.goal?.status, "blocked");
+
+  // Budget-limited -> refusal -> resume same goal with raised --tokens limit without replacing it
+  await rpc.run("/goal --replace --tokens 1 budget-task", ["text"]);
+  assert.equal(rpc.state.goal?.status, "budget_limited");
+  const budgetGoalId = rpc.state.goal?.id;
+  assert.ok(budgetGoalId, "expected budget-limited goal id");
+  await expectSingleRefusal(
+    "/goal new after budget",
+    /^An unfinished goal is budget limited\. Run \/goal resume with a higher --tokens, --wall, or --waves limit to continue it, pass --replace to replace it, or run \/goal clear first\.$/,
+  );
+  const resumedBudgetReqs = await rpc.run("/goal resume --tokens 1000", ["complete", "text"]);
+  assert.equal(resumedBudgetReqs.length, 2);
+  assert.equal(rpc.state.goal?.id, budgetGoalId);
+  assert.equal(rpc.state.goal?.objective, "budget-task");
+  assert.equal(rpc.state.goal?.status, "complete");
+
+  // Usage-limited -> refusal
+  await rpc.run("/goal --quota-waits 0 usage-task", ["quota"]);
+  assert.equal(rpc.state.goal?.status, "usage_limited");
+  await expectSingleRefusal(
+    "/goal new after usage",
+    /^An unfinished goal is usage limited\. Run \/goal resume to continue it, pass --replace to replace it, or run \/goal clear first\.$/,
+  );
+
+  // Stop/restart (restored paused) -> refusal -> explicit --replace -> /goal clear -> new /goal
+  rpc.local.plans.push("hold");
+  const beforeStop = rpc.local.requests.length;
+  await rpc.command("/goal --replace stoppable-task");
+  await rpc.until(() => rpc.local.requests.length === beforeStop + 1, "stoppable held");
+  await rpc.call("abort");
+  await rpc.restart();
+  await rpc.call("get_state");
+  await expectSingleRefusal("/goal new after restart", pausedRe);
+  await rpc.run("/goal --replace replaced-after-restart", ["complete", "text"]);
+  assert.equal(rpc.state.goal?.status, "complete");
+  await rpc.command("/goal clear");
+  assert.equal(rpc.state.goal === null, true);
+  await rpc.run("/goal fresh-after-clear", ["complete", "text"]);
+  assert.equal(rpc.state.goal?.status, "complete");
+  rpc.checkClean();
+});
