@@ -525,6 +525,7 @@ export class GoalLoop implements LoopHost {
   private context(event: ContextEvent, ctx: Ctx): ContextEventResult | undefined {
     const keep = (message: Message) => {
       if (message.role !== "custom" || message.customType !== EVENT_TYPE) return true;
+      if ((message.details as { kind?: string } | undefined)?.kind === "replacement_refused") return false;
       return message.content.length > 0 && !this.cancelledMessage(message);
     };
     const messages = event.messages.filter(keep);

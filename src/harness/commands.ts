@@ -1,6 +1,6 @@
 import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { parseGoal, parsePersist } from "../state/parse.ts";
-import type { GoalRequest, GoalState, InitialBaseline, Limits, PersistCommand } from "../types.ts";
+import { EVENT_TYPE, type GoalRequest, type GoalState, type InitialBaseline, type Limits, type PersistCommand } from "../types.ts";
 import { VerificationInterrupted } from "../verify/deliverables.ts";
 import { computeWorkspaceFingerprint } from "../verify/fingerprint.ts";
 import { resolveRoute } from "../model-layer/wire.ts";
@@ -83,13 +83,21 @@ function needsConsent(current: GoalState | null, request: GoalRequest): current 
   return current !== null && current.status !== "complete" && !request.replace;
 }
 
-async function canReplace(current: GoalState, request: GoalRequest, ctx: ExtensionContext, signal: AbortSignal) {
-  if (ctx.mode === "tui" && ctx.hasUI) {
-    const text = `Current goal\n${current.objective}\n\nNew goal\n${request.objective}`;
-    return ctx.ui.confirm("Replace active goal?", text, { signal });
+function refuseReplacement(loop: LoopHost, current: GoalState, ctx: ExtensionContext): void {
+  const resume = current.status === "paused" ? " Use /goal resume to continue it." : "";
+  const content = `New goal not started: the existing goal is ${current.status.replaceAll("_", " ")}.${resume} ` +
+    "Use /goal --replace ... to replace it or /goal clear to remove it.";
+  ctx.ui.notify(content, "warning");
+  // BB ignores RPC notify. Show the refusal without sending either objective or starting a turn.
+  if (ctx.mode === "rpc" && process.env.BB_THREAD_ID) {
+    loop.pi.sendMessage({ customType: EVENT_TYPE, display: true, content, details: { kind: "replacement_refused" } },
+      { triggerTurn: false });
   }
-  ctx.ui.notify("An unfinished goal is active. Pass --replace or run /goal clear first.", "warning");
-  return false;
+}
+
+async function canReplace(current: GoalState, request: GoalRequest, ctx: ExtensionContext, signal: AbortSignal) {
+  const text = `Current goal\n${current.objective}\n\nNew goal\n${request.objective}`;
+  return ctx.ui.confirm("Replace active goal?", text, { signal });
 }
 
 async function captureBaseline(config: GoalRequest["config"], cwd: string, signal: AbortSignal): Promise<InitialBaseline | undefined> {
@@ -116,6 +124,9 @@ function commitGoal(loop: LoopHost, request: GoalRequest, ctx: ExtensionContext,
 async function create(loop: LoopHost, request: GoalRequest, ctx: ExtensionContext): Promise<void> {
   loop.cancelPendingCreate();
   const { goal, goalGeneration: generation } = loop.state;
+  if (needsConsent(goal, request) && (ctx.mode !== "tui" || !ctx.hasUI)) {
+    return refuseReplacement(loop, goal, ctx);
+  }
   const controller = new AbortController();
   const { signal } = controller;
   loop.pendingCreate = { generation, controller };

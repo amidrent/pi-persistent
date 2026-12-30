@@ -560,6 +560,40 @@ test("TUI requests consent for replacement and RPC, print and JSON never open a 
   }
 });
 
+test("BB displays refused /goal replacements without steering or sending the refusal to the model", async t => {
+  const previous = process.env.BB_THREAD_ID;
+  t.after(() => {
+    if (previous === undefined) delete process.env.BB_THREAD_ID;
+    else process.env.BB_THREAD_ID = previous;
+  });
+  const h = new Host(t, "rpc");
+  await h.command("original-private-task");
+  await h.command("pause");
+  const saved = h.state.snapshot();
+  const before = h.sent.length;
+  delete process.env.BB_THREAD_ID;
+  await h.command("candidate-private-task");
+  assert.match(h.notices.at(-1)!, /--replace/);
+  assert.equal(h.sent.length, before);
+
+  process.env.BB_THREAD_ID = "thr_test";
+  await h.command("--verify 'touch rejected' candidate-private-task");
+  assert.equal(h.confirmations, 0);
+  assert.deepEqual(h.state.snapshot(), saved);
+  assert.equal(h.sent.length, before + 1);
+  const { message, triggerTurn } = h.sent[before];
+  assert.equal(triggerTurn, false);
+  assert.ok("display" in message && message.display === true);
+  assert.match(message.content, /paused.*\/goal resume.*\/goal --replace/);
+  assert.doesNotMatch(JSON.stringify(message), /private-task|touch rejected/);
+  const notice = { ...message, role: "custom", timestamp: 1 };
+  assert.deepEqual(h.fire("context", { messages: [notice] }), { messages: [] });
+
+  await h.command("--replace replacement");
+  assert.equal(h.goal.objective, "replacement");
+  assert.equal(h.triggers.length, 2);
+});
+
 test("new input aborts a pending replacement confirmation without changing the existing goal", async t => {
   const h = new Host(t, "tui");
   await h.command("existing");

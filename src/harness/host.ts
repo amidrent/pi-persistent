@@ -8,7 +8,7 @@ export interface PendingCreate { generation: number; controller: AbortController
 
 /** The part of the goal loop used by slash commands and tools. */
 export interface LoopHost {
-  readonly pi: Pick<ExtensionAPI, "getFlag" | "getCommands" | "sendUserMessage" | "on" | "registerCommand" | "registerFlag" |
+  readonly pi: Pick<ExtensionAPI, "getFlag" | "getCommands" | "sendMessage" | "sendUserMessage" | "on" | "registerCommand" | "registerFlag" |
     "registerShortcut" | "registerTool" | "setModel"> & Partial<Pick<ExtensionAPI, "getSettings" | "registerVirtualModel">>;
   readonly state: Pick<SessionState, "cancelPending" | "clear" | "create" | "data" | "forceWaveNextTurn" |
     "goal" | "goalGeneration" | "persistent" | "resume" | "setPersistent" | "transition">;
